@@ -25,3 +25,7 @@ TOPST AI-G 보드의 NPU에서 돌릴 모델을 **Windows에서, 리눅스 없�
 | **모델 모음**: YOLOv8 · ResNet 같은 모델을 골라 바로 빌드 | **보드에서 실행**: 보드의 NPU에서 돌리고 PC 결과와 비교 |
 
 NPU에서 돌지 못하는 연산이 있으면 앱이 찾아 잘라 내고, 그 부분을 보드 CPU에서 도는 코드로 만들어 줍니다.
+
+## 라이선스
+
+이 저장소의 코드는 [MIT 라이선스](LICENSE)로 공개합니다. 글꼴(SIL OFL 1.1)과 TOPST · Telechips 로고 · 앱 아이콘(Telechips Inc.의 상표)은 여기에 들어가지 않으며, 출처와 조건은 [SOURCES.md](src/TopstToolkit.App/Assets/SOURCES.md)에 있습니다.

@@ -1,14 +1,16 @@
 # Assets 출처
 
-2026-11-20에 받았다. 규칙과 쓰임은 [docs/design-system.md](../../../docs/design-system.md).
+2026-11-20에 받았다. 이 파일들은 저장소의 MIT 라이선스(`LICENSE`)에 들어가지 않고, 아래 조건을 따른다.
 
 ## Brand
+
+TOPST · Telechips 이름과 로고, 그 심볼로 만든 앱 아이콘은 Telechips Inc.의 상표이며 MIT 라이선스로 공개하는 것이 아니다.
 
 | 파일 | 출처 | 비고 | SHA-256 |
 |---|---|---|---|
 | `Brand/topst-logo.svg` | `https://topst.ai/logo.svg` 그대로 | TOPST 및 TOPST 심볼은 Telechips Inc.의 등록 상표 | `99D2DC89C82BA6C2E84B4510467C7AD51121E0B8AB22EC4B42F945C7F89D46EA` |
 | `Brand/topst-symbol.svg` | 위 파일에서 워드마크(검정 경로 5개)와 200×47 클립을 지우고 정사각 viewBox(`0 -0.84 48.6 48.6`)로 자른 것 | 점 25개·그라데이션 25개는 원본 그대로 | `B3469FCB8A940C0F7C239287A244D3DE0BDDAEF7F649648D40A80F7631D9732C` |
-| `Brand/app.ico` | `topst-symbol.svg`에서 `build\gen-app-icon.py`로 만든 앱 아이콘 (2026-11-24) | 16~32 px는 "T" 단순형, 40~256 px는 원본 모양. 다시 만들 때는 스크립트를 돌린다 | — |
+| `Brand/app.ico` | `topst-symbol.svg`로 만든 앱 아이콘 (2026-11-24) | 16~32 px는 "T" 단순형, 40~256 px는 원본 모양 | — |
 | `Brand/telechips-wordmark.svg` | `https://www.telechips.com` 머리글의 인라인 SVG (130×24) | 페이지에서 직렬화한 값과 SHA-256 일치 확인. `fill="currentColor"` 단색. Telechips 상표 | `6ADB51CEBE00A5B977DB117FEED0C06D1BB7F4DBCDB9D17F25B938BE2E8D364C` |
 
 사내 공식 CI 파일이 생기면 이 파일들을 교체한다.
@@ -28,8 +30,6 @@
 | `Fonts/LICENSE-SourceSans3.md` | 같은 저장소 태그 3.052R의 `LICENSE.md` (zip에 없어서 따로 받음) | — |
 | `Fonts/D2Coding-Ver1.3.2-20180524.ttf` | `github.com/naver/d2codingfont` 릴리스 VER1.3.2 zip → `D2Coding/` | `8B1B23E5DE4DFF652FB0B938528150D2F531EDFDA281D3944618B655711ABA84` |
 | `Fonts/LICENSE-D2Coding.md` | 같은 저장소(`naver/d2-coding-font`)의 `LICENSE.md` (zip에 없어서 따로 받음) | — |
-
-받은 원본 압축 파일은 저장소 밖 `E:\TOPST\tc-nn-toolkit\win-verify\downloads\brand\`에 있다.
 
 ## WPF에서 확인한 패밀리 이름
 
