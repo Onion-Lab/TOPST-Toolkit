@@ -83,7 +83,7 @@ public partial class App : Application
             string? Arg(string name) => Array.IndexOf(e.Args, name) is var at and >= 0 && at + 1 < e.Args.Length ? e.Args[at + 1] : null;
             var exitCode = await ScreenCapture.RunAsync(e.Args[shotsAt + 1], demo: e.Args.Contains("--demo"), Arg("--run"), Arg("--force-output"), Arg("--prefix"), Arg("--project"), Arg("--check"),
                 components: e.Args.Contains("--components"), zooModel: Arg("--zoo"), board: Arg("--board"), boardVideo: Arg("--board-video"),
-                intro: Arg("--intro"), update: Arg("--update"));
+                intro: Arg("--intro"), update: Arg("--update"), boardUtilities: Arg("--board-utilities"), install: e.Args.Contains("--install"), remove: e.Args.Contains("--remove"));
             Shutdown(exitCode);
             return;
         }

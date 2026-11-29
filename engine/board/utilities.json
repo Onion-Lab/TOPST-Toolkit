@@ -1,0 +1,26 @@
+{
+  "about": "What the board page's 유틸리티 tab can put on the TOPST AI-G board when the user asks for it (design section 5.10, 11 2026-11-30). Each comes from its official source, is checked by SHA-256 on the PC, kept there for the next board, and sent over SSH into its own folder under /opt/topst-toolkit. The board page itself needs none of them.",
+  "root": "/opt/topst-toolkit",
+  "utilities": [
+    {
+      "id": "python",
+      "title": "파이썬 3.12",
+      "name": { "object": "파이썬을", "subject": "파이썬이" },
+      "version": "3.12.16",
+      "folder": "python",
+      "program": "bin/python3.12",
+      "commands": ["python3.12", "python3"],
+      "installedBytes": 92274688,
+      "download": {
+        "id": "board-python",
+        "name": "파이썬 3.12.16 (python-build-standalone 20261124, aarch64)",
+        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+        "sha256": "518e24b37e356775d82d5609cd9d48e27e211381a39ae416381ba696bf76c25c",
+        "bytes": 29463499,
+        "license": "PSF-2.0 (CPython) · 함께 든 라이브러리는 각자의 라이선스",
+        "licenseUrl": "https://docs.python.org/3.12/license.html",
+        "localName": "cpython-3.12.16-20261124-aarch64-install_only_stripped.tar.gz"
+      }
+    }
+  ]
+}

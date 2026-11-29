@@ -5,8 +5,10 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using TopstToolkit.App.Controls;
 using TopstToolkit.App.Services;
 using TopstToolkit.App.ViewModels;
+using TopstToolkit.Core.Board;
 using TopstToolkit.Core.Pipeline;
 using TopstToolkit.Core.Presets;
 using TopstToolkit.Core.Projects;
@@ -93,7 +95,7 @@ internal static class ScreenCapture
 
     public static async Task<int> RunAsync(string outDir, bool demo, string? model, string? forceOutput, string? prefix, string? projectId = null,
         string? checkModel = null, bool components = false, string? zooModel = null, string? board = null, string? boardVideo = null,
-        string? intro = null, string? update = null)
+        string? intro = null, string? update = null, string? boardUtilities = null, bool install = false, bool remove = false)
     {
         outDir = Path.GetFullPath(outDir);
         Directory.CreateDirectory(outDir);
@@ -106,7 +108,8 @@ internal static class ScreenCapture
                 return await UpdateEndToEndAsync(outDir, prefix ?? "update");
             var workspace = Path.Combine(outDir, "_workspace");
             // the start-up animation plays over whatever an earlier capture left in the workspace (the guide: a real project)
-            if (model is null && projectId is null && checkModel is null && intro is null && Directory.Exists(workspace))
+            // a board utility downloaded by an earlier capture is used again (the second install of a test sends it from here)
+            if (model is null && projectId is null && checkModel is null && intro is null && (boardUtilities is null or "demo") && Directory.Exists(workspace))
                 Directory.Delete(workspace, recursive: true);
             if (components && Environment.GetEnvironmentVariable(TopstToolkit.Core.Components.ComponentsRoot.EnvironmentVariable) is not { Length: > 0 })
                 throw new InvalidOperationException("--components installs for real: set TOPST_COMPONENTS_ROOT to a test folder first, never the user's own components folder.");
@@ -135,6 +138,10 @@ internal static class ScreenCapture
                 return await ZooAsync(shell, services, host, outDir, zooModel, prefix ?? "zoo");
             if (update is not null)
                 return await UpdateDemoAsync(shell, services, host, outDir, prefix ?? "update");
+            if (boardUtilities == "demo")
+                return await BoardUtilitiesDemoAsync(shell, host, outDir, prefix ?? "utilities");
+            if (boardUtilities is not null)
+                return await BoardUtilitiesAsync(shell, host, outDir, boardUtilities, install, remove, prefix ?? "utilities");
 
             // --demo --intro 0.25,1.2,...: the start-up animation stopped at those seconds, over the demo home screen
             if (intro is not null)
@@ -856,6 +863,127 @@ internal static class ScreenCapture
     }
 
     /// <summary>Waits for what a page loads in the background (thumbnails, results) and for queued UI work.</summary>
+    /// <summary>
+    /// <c>--board-utilities demo</c>: every state of 보드 › 유틸리티 (docs/mockups/mockup-board-python.html) with made-up
+    /// board answers, no board and no network.
+    /// </summary>
+    private static async Task<int> BoardUtilitiesDemoAsync(ShellViewModel shell, ShellHost host, string outDir, string prefix)
+    {
+        string Shot(string name) => Path.Combine(outDir, $"{prefix}-{name}.png");
+        shell.NavigateTo("board");
+        await Settle(shell);
+        var page = (BoardViewModel)shell.CurrentPage!;
+        page.IsConnected = true;
+        page.ChipText = "연결됨";
+        page.ChipKind = ChipKind.Ok;
+        page.HeaderCaption = "ai-g-topst · 192.168.0.100";
+        page.IsUtilitiesTab = true;
+        var u = page.Utilities;
+        const long Gb = 1L << 30, Mb = 1L << 20;
+        var stock = new BoardUtilityState { FreeBytes = (long)(3.2 * Gb), TempFreeBytes = 684 * Mb };
+        var withPython = stock with { BoardCommands = new Dictionary<string, string> { ["python3"] = "Python 3.10.13" } };
+        var installed = stock with
+        {
+            Installed = true, Version = "3.12.16", InstalledAt = DateTimeOffset.Now.Date.AddHours(23).AddMinutes(41), Bytes = 87 * Mb,
+            Commands = ["python3.12", "python3"], FreeBytes = (long)(3.1 * Gb),
+        };
+        var installedBeside = installed with { Commands = ["python3.12"], BoardCommands = withPython.BoardCommands };
+
+        u.ShowForCapture(UtilityCardState.NotInstalled, stock);
+        await Settle(shell);
+        Save(host, Shot("1-list"));
+        u.ShowForCapture(UtilityCardState.NotInstalled, withPython);
+        await Settle(shell);
+        Save(host, Shot("1b-list-board-has-python"));
+        u.ShowForCapture(UtilityCardState.Confirm, stock);
+        await Settle(shell);
+        Save(host, Shot("2-confirm"));
+        u.ShowForCapture(UtilityCardState.Confirm, withPython, downloaded: true);
+        await Settle(shell);
+        Save(host, Shot("2b-confirm-downloaded-board-has-python"));
+        u.ShowForCapture(UtilityCardState.Installing, stock, elapsed: TimeSpan.FromSeconds(9));
+        await Settle(shell);
+        Save(host, Shot("3-installing"));
+        u.ShowForCapture(UtilityCardState.Installed, installed);
+        await Settle(shell);
+        Save(host, Shot("4-installed"));
+        u.ShowForCapture(UtilityCardState.Installed, installedBeside);
+        await Settle(shell);
+        Save(host, Shot("4b-installed-beside-board-python"));
+        u.ShowForCapture(UtilityCardState.Failed, stock, error: "파이썬을 받지 못했어요.", help: "인터넷 연결을 확인하고 다시 시도해 주세요. 받던 부분부터 이어서 받아요.");
+        await Settle(shell);
+        Save(host, Shot("5-failed"));
+        File.WriteAllLines(Path.Combine(outDir, prefix + ".txt"),
+            [$"catalog: {u.Catalog?.Root} python={u.Python?.Version} {u.Python?.Download.Bytes} B", $"problem=[{u.Problem}]"]);
+        return u.Python is null ? 1 : 0;
+    }
+
+    /// <summary>
+    /// <c>--board-utilities &lt;address&gt; [--remove] [--install]</c>: 보드 › 유틸리티 with the real board — what it has;
+    /// with <c>--remove</c> it takes an installed Python off first ([지우기]), with <c>--install</c> it installs it for real
+    /// ([설치] → [설치 시작]: downloads the file once into the capture's workspace, then puts it on the board).
+    /// </summary>
+    private static async Task<int> BoardUtilitiesAsync(ShellViewModel shell, ShellHost host, string outDir, string boardHost, bool install, bool remove, string prefix)
+    {
+        string Shot(string name) => Path.Combine(outDir, $"{prefix}-{name}.png");
+        var log = new List<string>();
+        shell.NavigateTo("board");
+        var page = (BoardViewModel)shell.CurrentPage!;
+        page.Host = boardHost;
+        await page.ConnectCommand.ExecuteAsync(null);
+        log.Add($"connect: connected={page.IsConnected} error=[{page.ConnectError}] runner={shell.Board.Agent?.RunnerVersion}");
+        if (!page.IsConnected)
+        {
+            File.WriteAllLines(Path.Combine(outDir, prefix + ".txt"), log);
+            return 1;
+        }
+        page.IsUtilitiesTab = true;
+        var u = page.Utilities;
+        await u.Ready;
+        await Settle(shell);
+        Save(host, Shot("1-board"));
+        string State() => $"state={u.State} chip=[{u.ChipText}] title=[{u.Title}] meta=[{u.Meta}] note=[{u.HeaderNote}] command=[{u.CommandLine}] " +
+                          $"help=[{u.CommandHelp}] put=[{u.PutText}] free=[{u.BoardFreeText}] error=[{u.ErrorTitle} {u.ErrorHelp}] problem=[{u.Problem}]";
+        log.Add("board: " + State());
+        if (remove && u.State == UtilityCardState.Installed)
+        {
+            await u.RemoveCommand.ExecuteAsync(null);
+            await Settle(shell);
+            Save(host, Shot("1b-removed"));
+            log.Add("removed: " + State());
+        }
+        if (install && u.State == UtilityCardState.NotInstalled)
+        {
+            u.InstallCommand.Execute(null);
+            await Settle(shell);
+            Save(host, Shot("2-confirm"));
+            log.Add("confirm: " + $"download=[{u.DownloadText}] space=[{u.SpaceText} {u.FreeText}] folder=[{u.FolderText}] command=[{u.CommandName}]");
+            var started = DateTime.Now;
+            var running = u.StartInstallCommand.ExecuteAsync(null);
+            var shot = 0;
+            while (!running.IsCompleted)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(shot == 0 ? 2 : 4));
+                if (shot < 3 && u.State == UtilityCardState.Installing)
+                {
+                    await Settle(shell);
+                    Save(host, Shot($"3-installing-{++shot}"));
+                    log.Add($"installing: {State()} steps=[{string.Join(" | ", u.Steps.Select(s => $"{s.Title} {s.State} {s.Right} {s.Detail}"))}]");
+                }
+            }
+            await running;
+            log.Add($"install took {(DateTime.Now - started).TotalSeconds:0} s");
+            await Settle(shell);
+            Save(host, Shot("4-after"));
+            log.Add("after: " + State());
+        }
+        shell.FlushLog();
+        log.AddRange(shell.Log.Select(l => "log: " + l.Text));
+        await shell.Board.DisconnectAsync();
+        File.WriteAllLines(Path.Combine(outDir, prefix + ".txt"), log);
+        return 0;
+    }
+
     /// <summary>
     /// <c>--update demo</c>: every state of the update pill and card (docs/mockups/mockup-update.html) with a made-up
     /// release 0.2.0, no network.

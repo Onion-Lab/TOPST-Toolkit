@@ -171,6 +171,53 @@ public sealed class SshClient
         }
     }
 
+    /// <summary>
+    /// Copies one file to a path on the board through ssh's stdin (<c>cat &gt; path</c>), reporting the bytes sent:
+    /// scp says nothing while it copies, and a file of tens of MB should show how far it is.
+    /// </summary>
+    public async Task UploadStreamAsync(string localFile, string remotePath, IProgress<long>? progress = null, CancellationToken ct = default)
+    {
+        var slash = remotePath.LastIndexOf('/');
+        var folder = slash > 0 ? remotePath[..slash] : "/";
+        using var process = Start($"mkdir -p {Quote(folder)} && cat > {Quote(remotePath)}");
+        var stderr = process.StandardError.ReadToEndAsync(CancellationToken.None);
+        _ = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        try
+        {
+            await using (var input = new FileStream(localFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true))
+            {
+                var stdin = process.StandardInput.BaseStream;
+                var buffer = new byte[1 << 18];
+                long sent = 0;
+                int n;
+                while ((n = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                {
+                    await stdin.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
+                    sent += n;
+                    progress?.Report(sent);
+                }
+                await stdin.FlushAsync(ct).ConfigureAwait(false);
+            }
+            process.StandardInput.Close();
+            await process.WaitForExitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            Kill(process);
+            throw;
+        }
+        catch (IOException)
+        {
+            // the pipe broke: ssh ended early; its exit code and stderr say why
+            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        if (process.ExitCode != 0)
+        {
+            var text = await stderr.ConfigureAwait(false);
+            throw process.ExitCode == 255 ? Classify(text) : new BoardException(BoardFailure.Command, "보드로 파일을 보내지 못했어요", text.Trim());
+        }
+    }
+
     /// <summary>Starts a long-running command whose stdin and stdout the caller drives (binary through <c>BaseStream</c>).</summary>
     public Process Start(string command)
     {

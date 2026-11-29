@@ -368,6 +368,12 @@ public sealed class BoardPackager(ProjectStore store, EngineLayout? layout)
                 b.AppendLine("```");
                 b.AppendLine();
             }
+            if (hasBoardCheck || hasTailCheck)
+            {
+                // the stock board image has no Python (design §11 2026-11-29); the app can put one there (보드 › 유틸리티)
+                b.AppendLine("확인 스크립트는 보드의 파이썬(`python3`)으로 돕니다. 보드에 파이썬이 없으면 TOPST Toolkit의 보드 › 유틸리티에서 설치할 수 있습니다.");
+                b.AppendLine();
+            }
             if (hasRuntimeSource)
             {
                 b.AppendLine($"직접 다시 빌드할 때: `runtime/`에 `{boardName}/network.h`와 `{boardName}/post_process.c`를 복사한 뒤 `sh {FastBuildScript}` (잘라낸 구간 코드 포함) 또는 `make` (툴킷 코드만).");

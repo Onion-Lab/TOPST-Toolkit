@@ -43,6 +43,7 @@ public partial class BoardViewModel : ObservableObject, IPageViewModel
         Board = shell.Board;
         Run = new BoardRunViewModel(services, shell, this);
         Manage = new BoardManageViewModel(services, shell, this);
+        Utilities = new BoardUtilitiesViewModel(services, shell);
         _host = services.Settings.BoardHost ?? "";
         _user = services.Settings.BoardUser is { Length: > 0 } user ? user : "root";
         Board.StatusChanged += (_, _) => OnBoardChanged();
@@ -52,6 +53,7 @@ public partial class BoardViewModel : ObservableObject, IPageViewModel
     public BoardConnection Board { get; }
     public BoardRunViewModel Run { get; }
     public BoardManageViewModel Manage { get; }
+    public BoardUtilitiesViewModel Utilities { get; }
 
     public void OnShown()
     {
@@ -63,6 +65,8 @@ public partial class BoardViewModel : ObservableObject, IPageViewModel
             Run.OnShown();
             if (IsManageTab)
                 _ = Manage.RefreshAsync();
+            if (IsUtilitiesTab)
+                _ = Utilities.RefreshAsync();
         }
     }
 
@@ -235,30 +239,39 @@ public partial class BoardViewModel : ObservableObject, IPageViewModel
     [ObservableProperty] private bool _isStatusTab = true;
     [ObservableProperty] private bool _isRunTab;
     [ObservableProperty] private bool _isManageTab;
+    /// <summary>유틸리티 (docs/mockups/mockup-board-python.html): programs the user may put on the board.</summary>
+    [ObservableProperty] private bool _isUtilitiesTab;
 
     partial void OnIsStatusTabChanged(bool value)
     {
         if (!value) return;
-        IsRunTab = IsManageTab = false;
+        IsRunTab = IsManageTab = IsUtilitiesTab = false;
     }
 
     partial void OnIsRunTabChanged(bool value)
     {
         if (!value) return;
-        IsStatusTab = IsManageTab = false;
+        IsStatusTab = IsManageTab = IsUtilitiesTab = false;
         Run.OnShown();
     }
 
     partial void OnIsManageTabChanged(bool value)
     {
         if (!value) return;
-        IsStatusTab = IsRunTab = false;
+        IsStatusTab = IsRunTab = IsUtilitiesTab = false;
         _ = Manage.RefreshAsync();
+    }
+
+    partial void OnIsUtilitiesTabChanged(bool value)
+    {
+        if (!value) return;
+        IsStatusTab = IsRunTab = IsManageTab = false;
+        _ = Utilities.RefreshAsync();
     }
 
     public void ShowRunTab()
     {
-        IsStatusTab = IsManageTab = false;
+        IsStatusTab = IsManageTab = IsUtilitiesTab = false;
         IsRunTab = true;
     }
 
