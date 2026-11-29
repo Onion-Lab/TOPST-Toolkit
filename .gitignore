@@ -11,6 +11,9 @@ TestResults/
 # local scratch
 *.log
 
+# the board runner program, built from engine/board/topst_runner.c for the release
+engine/board/topst-runner
+
 # Python caches (the helper and zoo scripts leave them next to themselves)
 __pycache__/
 *.pyc

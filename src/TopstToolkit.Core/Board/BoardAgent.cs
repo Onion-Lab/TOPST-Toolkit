@@ -91,27 +91,43 @@ public sealed class BoardAgent
     public const string ManifestName = "topst.json";
     public static readonly string[] ModelFiles = ["net.so", "npu_cmd.bin", "quantized_network.bin"];
 
+    /// <summary>The runner program that comes with the app, built from <c>topst_runner.c</c> for the release.</summary>
+    public const string RunnerFileName = "topst-runner";
+
+    /// <summary>The bytes in the runner program before its version ("3+1a2b3c4d5e6f", ended by a 0 byte).</summary>
+    private static readonly byte[] VersionMarker = Encoding.ASCII.GetBytes("TOPST-RUNNER-VERSION=");
+
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true, WriteIndented = true };
 
-    public BoardAgent(SshClient ssh, string runnerScript)
+    public BoardAgent(SshClient ssh, string runnerFile)
     {
         Ssh = ssh;
-        RunnerScript = runnerScript;
-        RunnerVersion = ReadRunnerVersion(runnerScript);
+        RunnerFile = runnerFile;
+        RunnerVersion = ReadRunnerVersion(runnerFile);
     }
 
     public SshClient Ssh { get; }
-    public string RunnerScript { get; }
+    public string RunnerFile { get; }
     public string RunnerVersion { get; }
 
-    /// <summary>The runner that comes with the app: <c>engine\board\topst_runner.py</c> next to the helper scripts.</summary>
-    public static string RunnerScriptIn(string helpersDir) =>
-        System.IO.Path.Combine(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(helpersDir))!, "board", "topst_runner.py");
+    /// <summary>
+    /// The runner that comes with the app: <c>engine\board\topst-runner</c> next to the helper scripts, an AArch64 Linux
+    /// program (C, no Python needed on the board) that the release builds from <c>engine\board\topst_runner.c</c>.
+    /// </summary>
+    public static string RunnerFileIn(string helpersDir) =>
+        System.IO.Path.Combine(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(helpersDir))!, "board", RunnerFileName);
 
-    public static string ReadRunnerVersion(string script)
+    /// <summary>The version the runner program reports (<c>topst-runner version</c>), read from the file without running it.</summary>
+    public static string ReadRunnerVersion(string runnerFile)
     {
-        var match = Regex.Match(File.ReadAllText(script), "^VERSION\\s*=\\s*\"([^\"]+)\"", RegexOptions.Multiline);
-        return match.Success ? match.Groups[1].Value : throw new InvalidDataException("no VERSION in " + script);
+        var bytes = File.ReadAllBytes(runnerFile);
+        var at = bytes.AsSpan().IndexOf(VersionMarker);
+        if (at < 0)
+            throw new InvalidDataException("no version in " + runnerFile);
+        var rest = bytes.AsSpan(at + VersionMarker.Length);
+        var end = rest.IndexOf((byte)0);
+        var version = Encoding.ASCII.GetString(end < 0 ? rest : rest[..end]);
+        return Regex.IsMatch(version, "^[0-9]+(\\+[0-9a-f]+)?$") ? version : throw new InvalidDataException($"unreadable version '{version}' in {runnerFile}");
     }
 
     /// <summary>Puts the runner in <c>/usr/bin</c> unless the same version is already there. True when it was installed now.</summary>
@@ -121,13 +137,9 @@ public sealed class BoardAgent
         if (current.StdOut.Trim() == RunnerVersion)
             return false;
         // through /tmp, then install: a half-copied runner never sits in /usr/bin
-        var staging = Path.Combine(Path.GetTempPath(), "topst-runner");
-        Directory.CreateDirectory(staging);
-        var local = Path.Combine(staging, "topst-runner");
-        File.WriteAllText(local, File.ReadAllText(RunnerScript).Replace("\r\n", "\n"), new UTF8Encoding(false));
         await Ssh.RunCheckedAsync("mkdir -p /tmp/topst-upload", ct: ct).ConfigureAwait(false);
-        await Ssh.UploadAsync([local], "/tmp/topst-upload", ct).ConfigureAwait(false);
-        await Ssh.RunCheckedAsync($"install -m 0755 /tmp/topst-upload/topst-runner {RunnerPath} && rm -rf /tmp/topst-upload", ct: ct).ConfigureAwait(false);
+        await Ssh.UploadAsync([RunnerFile], "/tmp/topst-upload", ct).ConfigureAwait(false);
+        await Ssh.RunCheckedAsync($"install -m 0755 /tmp/topst-upload/{RunnerFileName} {RunnerPath} && rm -rf /tmp/topst-upload", ct: ct).ConfigureAwait(false);
         var installed = (await Ssh.RunCheckedAsync($"{RunnerPath} version", ct: ct).ConfigureAwait(false)).Trim();
         if (installed != RunnerVersion)
             throw new BoardException(BoardFailure.Command, "보드에 실행기를 설치하지 못했어요", $"expected {RunnerVersion}, got '{installed}'");

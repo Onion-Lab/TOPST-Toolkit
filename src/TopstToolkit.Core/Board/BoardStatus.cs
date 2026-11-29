@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 
 namespace TopstToolkit.Core.Board;
 
-/// <summary>One status line of <c>topst-runner monitor</c> (engine/board/topst_runner.py, <c>status_line</c>).</summary>
+/// <summary>One status line of <c>topst-runner monitor</c> (engine/board/topst_runner.c, <c>status_line</c>).</summary>
 public sealed class BoardStatus
 {
     [JsonPropertyName("t")] public double Time { get; init; }

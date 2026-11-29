@@ -54,14 +54,14 @@ public partial class BoardConnection : ObservableObject
     /// <summary>The status lines of the last 15 minutes and what the app ran then (the graphs of 보드 › 상태).</summary>
     public BoardHistory History { get; } = new();
 
-    /// <summary>The runner that comes with the app: engine\board\topst_runner.py.</summary>
-    public static string? RunnerScript()
+    /// <summary>The runner that comes with the app: engine\board\topst-runner (built from topst_runner.c).</summary>
+    public static string? RunnerFile()
     {
         var helpers = EngineLayout.FindHelpersDir() ?? EngineLayout.FindHelpersDir(AppContext.BaseDirectory);
         if (helpers is null)
             return null;
-        var script = BoardAgent.RunnerScriptIn(helpers);
-        return File.Exists(script) ? script : null;
+        var file = BoardAgent.RunnerFileIn(helpers);
+        return File.Exists(file) ? file : null;
     }
 
     /// <summary>
@@ -71,9 +71,9 @@ public partial class BoardConnection : ObservableObject
     public async Task ConnectAsync(BoardTarget target, CancellationToken ct = default)
     {
         await DisconnectAsync();
-        var script = RunnerScript() ?? throw new BoardException(BoardFailure.Command, "앱의 보드 실행기 파일이 없어요", "engine\\board\\topst_runner.py");
+        var runner = RunnerFile() ?? throw new BoardException(BoardFailure.Command, "앱의 보드 실행기 파일이 없어요", "engine\\board\\" + BoardAgent.RunnerFileName);
         var ssh = new SshClient(target);
-        var agent = new BoardAgent(ssh, script);
+        var agent = new BoardAgent(ssh, runner);
         await agent.EnsureRunnerAsync(ct);
 
         var first = new TaskCompletionSource<BoardStatus>(TaskCreationOptions.RunContinuationsAsynchronously);

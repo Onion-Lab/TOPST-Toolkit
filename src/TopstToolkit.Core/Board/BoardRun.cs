@@ -255,6 +255,7 @@ public sealed class BoardRunSession : IAsyncDisposable
     private static string ReadyError(string? stage) => stage switch
     {
         "files" => "보드에 모델 파일이 없어요",
+        "library" => "보드에 NPU 라이브러리가 없어요",
         "npu" => "보드의 NPU를 열지 못했어요. 다른 프로그램이 쓰고 있을 수 있어요",
         "load" => "보드에서 모델을 올리지 못했어요",
         "buffer" => "보드의 NPU용 메모리가 모자라요",

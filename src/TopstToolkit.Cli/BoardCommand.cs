@@ -22,7 +22,7 @@ internal static class BoardCommand
     {
         var target = new BoardTarget(option("--host") ?? "192.168.0.100", option("--user") ?? "root");
         var ssh = new SshClient(target);
-        var agent = new BoardAgent(ssh, BoardAgent.RunnerScriptIn(layout.HelpersDir));
+        var agent = new BoardAgent(ssh, BoardAgent.RunnerFileIn(layout.HelpersDir));
         var store = new ProjectStore(new WorkspaceRoot(workspaceDir));
         var npu = int.TryParse(option("--npu"), out var n) ? n : 0;
         using var cts = new CancellationTokenSource();

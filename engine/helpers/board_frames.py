@@ -1,4 +1,4 @@
-"""Pictures and video frames for the board runner (engine/board/topst_runner.py), prepared the way the toolkit's
+"""Pictures and video frames for the board runner (engine/board/topst_runner.c), prepared the way the toolkit's
 simulator prepares a picture, so the board gets what the PC simulation got:
 
   EnlightSDK/simulator/transforms/detector_transforms.py
