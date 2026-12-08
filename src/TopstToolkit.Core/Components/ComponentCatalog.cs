@@ -18,6 +18,11 @@ public sealed class ComponentCatalog
     public const string BoardTools = "board-tools";
     /// <summary>Id of the model zoo's export packages (design §5.9), installed with the engine's Python into a folder of their own.</summary>
     public const string Zoo = "zoo";
+    /// <summary>
+    /// Id of the compile tools for board libraries (design §5.10 ④⑤): the Arm toolchain with its C++ part, CMake and
+    /// Ninja. Installed the first time the user compiles a library, never by Setup.
+    /// </summary>
+    public const string BoardBuild = "board-build";
 
     [JsonPropertyName("schema")] public int Schema { get; init; }
     [JsonPropertyName("components")] public List<ComponentSpec> Components { get; init; } = [];
@@ -75,6 +80,11 @@ public sealed class ComponentSpec
     [JsonPropertyName("setup")] public bool Setup { get; init; } = true;
     /// <summary>Another component this one runs with (the model zoo's packages run with the engine's Python).</summary>
     [JsonPropertyName("needs")] public string? Needs { get; init; }
+    /// <summary>
+    /// Installed only when the user asks for it (the first compile of a library, or 설정 › 구성 요소): Setup and an
+    /// install of "everything" leave it out, unless it is installed already and needs bringing up to date.
+    /// </summary>
+    [JsonPropertyName("onDemand")] public bool OnDemand { get; init; }
     [JsonPropertyName("installedBytes")] public long InstalledBytes { get; init; }
     [JsonPropertyName("downloads")] public List<DownloadSpec> Downloads { get; init; } = [];
     [JsonPropertyName("packages")] public PackagesSpec? Packages { get; init; }
@@ -82,6 +92,8 @@ public sealed class ComponentSpec
     [JsonPropertyName("toolkit")] public ToolkitSpec? Toolkit { get; init; }
     [JsonPropertyName("prune")] public PruneSpec? Prune { get; init; }
     [JsonPropertyName("archive")] public ArchiveSpec? Archive { get; init; }
+    /// <summary>Members of zip files (CMake, Ninja) extracted into folders of the component.</summary>
+    [JsonPropertyName("zips")] public List<ZipSpec> Zips { get; init; } = [];
     /// <summary>Paths (relative to the component folder) that must exist after the install.</summary>
     [JsonPropertyName("requiredFiles")] public List<string> RequiredFiles { get; init; } = [];
 
@@ -172,8 +184,32 @@ public sealed class ArchiveSpec
 {
     [JsonPropertyName("download")] public string Download { get; init; } = "";
     [JsonPropertyName("root")] public string Root { get; init; } = "";
+    /// <summary>
+    /// The folder of the component the members go to, without the archive's own top folder (<c>gcc</c>: a short path,
+    /// since the compiler's Windows build cannot open files under paths longer than 260 characters). Empty: the
+    /// archive's top folder stays (the board tools).
+    /// </summary>
+    [JsonPropertyName("to")] public string To { get; init; } = "";
+    /// <summary>
+    /// Another component extracted from the same archive: the files it has are hard links to its copies instead of
+    /// being extracted again (same drive only; otherwise they are extracted).
+    /// </summary>
+    [JsonPropertyName("linkFrom")] public string? LinkFrom { get; init; }
     [JsonPropertyName("members")] public List<string> Members { get; init; } = [];
     [JsonPropertyName("renames")] public List<RenameRule> Renames { get; init; } = [];
+    /// <summary>Second names of files (the archive keeps them as copies): hard links, or copies where links cannot be made.</summary>
+    [JsonPropertyName("aliases")] public List<RenameRule> Aliases { get; init; } = [];
+}
+
+/// <summary>Members of a zip file, without its top folder, extracted into a folder of the component.</summary>
+public sealed class ZipSpec
+{
+    [JsonPropertyName("download")] public string Download { get; init; } = "";
+    /// <summary>The folder every entry starts with; empty when the files are at the top.</summary>
+    [JsonPropertyName("root")] public string Root { get; init; } = "";
+    [JsonPropertyName("to")] public string To { get; init; } = "";
+    /// <summary>Paths under <see cref="Root"/>; a trailing <c>/*</c> takes a whole folder.</summary>
+    [JsonPropertyName("members")] public List<string> Members { get; init; } = [];
 }
 
 public sealed class RenameRule

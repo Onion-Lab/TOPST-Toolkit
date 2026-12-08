@@ -11,9 +11,19 @@ namespace TopstToolkit.Core.Components;
 /// </summary>
 public static class ComponentBatch
 {
-    /// <summary>The components of <paramref name="requested"/> (or of the whole catalog) that are missing, broken or older than the catalog.</summary>
-    public static IReadOnlyList<string> Needed(ComponentInstaller installer, IEnumerable<string>? requested = null) =>
-        [.. installer.Catalog.Components.Select(c => c.Id).Where(id => requested is null || requested.Contains(id)).Where(id => !installer.IsCurrent(id))];
+    /// <summary>The components of <paramref name="requested"/> (or of <see cref="Everything"/>) that are missing, broken or older than the catalog.</summary>
+    public static IReadOnlyList<string> Needed(ComponentInstaller installer, IEnumerable<string>? requested = null)
+    {
+        var wanted = requested ?? Everything(installer);
+        return [.. installer.Catalog.Components.Select(c => c.Id).Where(wanted.Contains).Where(id => !installer.IsCurrent(id))];
+    }
+
+    /// <summary>
+    /// What an install of everything covers (Setup, the CLI's <c>all</c>): every component except those installed only on
+    /// demand (<see cref="ComponentSpec.OnDemand"/>), which come along only when they are there already, to be brought up to date.
+    /// </summary>
+    public static IReadOnlyList<string> Everything(ComponentInstaller installer) =>
+        [.. installer.Catalog.Components.Where(c => !c.OnDemand || installer.StateOf(c.Id) != ComponentState.Missing).Select(c => c.Id)];
 
     /// <param name="ids">In the catalog's order: a component comes after the one it needs.</param>
     /// <param name="together">Side by side, and a failure stops only what needs the failed component (Setup). Otherwise

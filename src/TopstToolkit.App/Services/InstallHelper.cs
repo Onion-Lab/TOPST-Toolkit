@@ -13,7 +13,8 @@ namespace TopstToolkit.App.Services;
 /// runs it right after copying the app, so the engine, the board tools and the model zoo's packages come with the install;
 /// the app runs it with administrator rights when the components folder is in Program Files and needs repairing.
 /// <code>
-///   --components engine,board-tools,zoo   what to install (default: all), only what is missing or older than the catalog
+///   --components engine,board-tools,zoo   what to install (default: all but the on-demand compile tools, which come along
+///                                         only when installed already), only what is missing or older than the catalog
 ///   --root &lt;folder&gt;                     the components folder (default: where the app looks, ComponentsRoot)
 ///   --lookup &lt;folder&gt;                   a folder with files downloaded before (repeatable; offline installs, tests)
 ///   --sequential                          one after another (the app's screen); otherwise the engine and board tools together
@@ -59,7 +60,7 @@ public static class InstallHelper
         if (args.Contains("--delete-kept-files"))
             return output.End(Try(output, installer.DeleteKeptFiles));
 
-        List<string> requested = Option("--components") is { } list ? [.. list.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)] : [.. catalog.Components.Select(c => c.Id)];
+        List<string> requested = Option("--components") is { } list ? [.. list.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)] : [.. ComponentBatch.Everything(installer)];
         var unknown = requested.Where(id => catalog.Components.All(c => c.Id != id)).ToList();
         if (unknown.Count > 0)
         {

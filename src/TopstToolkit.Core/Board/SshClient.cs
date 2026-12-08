@@ -171,6 +171,41 @@ public sealed class SshClient
         }
     }
 
+    /// <summary>Copies one file from the board to the PC (scp).</summary>
+    public async Task DownloadAsync(string remoteFile, string localFile, CancellationToken ct = default)
+    {
+        var psi = new ProcessStartInfo(_scp)
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true,
+        };
+        psi.ArgumentList.Add("-q");
+        foreach (var option in Options())
+            psi.ArgumentList.Add(option);
+        psi.ArgumentList.Add("-P");
+        psi.ArgumentList.Add(Target.Port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        psi.ArgumentList.Add($"{Target.Address}:{remoteFile}");
+        psi.ArgumentList.Add(localFile);
+        using var process = Process.Start(psi)!;
+        process.StandardInput.Close();
+        var stderr = process.StandardError.ReadToEndAsync(ct);
+        _ = process.StandardOutput.ReadToEndAsync(ct);
+        try
+        {
+            await process.WaitForExitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            Kill(process);
+            throw;
+        }
+        if (process.ExitCode != 0)
+        {
+            var text = await stderr.ConfigureAwait(false);
+            throw process.ExitCode == 255 ? Classify(text) : new BoardException(BoardFailure.Command, "보드에서 파일을 가져오지 못했어요", text.Trim());
+        }
+    }
+
     /// <summary>
     /// Copies one file to a path on the board through ssh's stdin (<c>cat &gt; path</c>), reporting the bytes sent:
     /// scp says nothing while it copies, and a file of tens of MB should show how far it is.
@@ -216,6 +251,56 @@ public sealed class SshClient
             var text = await stderr.ConfigureAwait(false);
             throw process.ExitCode == 255 ? Classify(text) : new BoardException(BoardFailure.Command, "보드로 파일을 보내지 못했어요", text.Trim());
         }
+    }
+
+    /// <summary>
+    /// Runs a command with a file as its stdin, reporting the bytes sent, and returns what it printed: sending a file
+    /// and working on it in one connection (every connection to the board costs seconds of key exchange).
+    /// </summary>
+    /// <exception cref="BoardException">ssh itself failed (exit 255), or the board did not finish in time.</exception>
+    public async Task<SshResult> StreamAsync(string command, string localFile, IProgress<long>? progress = null, TimeSpan? timeout = null,
+        CancellationToken ct = default)
+    {
+        using var process = Start(command);
+        var stdout = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+        var stderr = process.StandardError.ReadToEndAsync(CancellationToken.None);
+        try
+        {
+            await using (var input = new FileStream(localFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true))
+            {
+                var stdin = process.StandardInput.BaseStream;
+                var buffer = new byte[1 << 18];
+                long sent = 0;
+                int n;
+                while ((n = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                {
+                    await stdin.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
+                    sent += n;
+                    progress?.Report(sent);
+                }
+                await stdin.FlushAsync(ct).ConfigureAwait(false);
+            }
+            process.StandardInput.Close();
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(timeout ?? TimeSpan.FromMinutes(5));
+            await process.WaitForExitAsync(limit.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            Kill(process);
+            if (ct.IsCancellationRequested)
+                throw;
+            throw new BoardException(BoardFailure.Unreachable, "보드가 제때 답하지 않았어요", $"timed out: {command}");
+        }
+        catch (IOException)
+        {
+            // the pipe broke: the command ended early; its exit code and stderr say why
+            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        var result = new SshResult(process.ExitCode, await stdout.ConfigureAwait(false), await stderr.ConfigureAwait(false));
+        if (result.ExitCode == 255)
+            throw Classify(result.StdErr);
+        return result;
     }
 
     /// <summary>Starts a long-running command whose stdin and stdout the caller drives (binary through <c>BaseStream</c>).</summary>

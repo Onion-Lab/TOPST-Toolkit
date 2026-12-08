@@ -17,6 +17,7 @@
  *     topst-runner bench --model DIR [--npu 0|1] [--count 100]
  *     topst-runner soak --model DIR [--npu 0|1] --seconds S [--every 5]   runs without a pause; speed and temperature
  *     topst-runner models [--root /usr/share/topst-toolkit]
+ *     topst-runner check-libs DIR...   opens every shared library in the folders, one JSON line each
  *
  * Frames (serve): a 16-byte header, little endian: "TPF1", seq, length, kind (uint32 each), then `length` bytes.
  * kind 0 = one picture, RGB, 8 bits per channel, exactly width x height of the network (rows packed); kind 1 = stop.
@@ -34,6 +35,7 @@
  */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -564,6 +566,7 @@ static struct {
     void *(*network_load_from_file)(void *npu, char *sofile, char *cmdfile, char *paramfile);
     int (*network_get_input_width)(void *net);
     int (*network_get_input_height)(void *net);
+    int (*network_get_input_size)(void *net); /* NULL when the library does not have it */
     int (*network_get_output_size)(void *net);
     int (*network_get_type)(void *net);
     void *(*buffer_alloc)(void *npu, int size);
@@ -604,6 +607,10 @@ static int load_npu_library(failure_t *f)
     BIND(network_run_postprocess);
     BIND(network_close);
 #undef BIND
+    /* only a cross-check of the input buffer's size (net_open): the runner works without it */
+    void *input_size = dlsym(lib, "network_get_input_size");
+    if (input_size)
+        memcpy(&npu.network_get_input_size, &input_size, sizeof input_size);
     return 0;
 }
 
@@ -642,9 +649,16 @@ static int net_open(network_t *n, const char *model_dir, int cluster, failure_t 
     n->type = npu.network_get_type(n->net);
     if (n->width <= 0 || n->height <= 0 || n->width > 16384 || n->height > 16384)
         return fail(f, "load", "the network reports an input of %dx%d", n->width, n->height);
-    /* an RGB input buffer is as wide as the network rounded up to 16 pixels (tcnnapp does the same) */
-    n->stride = ((n->width + 15) / 16 * 16) * 3;
+    /* A row of the input buffer is a row of the picture rounded up to 16 bytes: the layout the compiler gives the
+     * network (the input's size in network.h, IACT in network_buf.txt) and the one the simulator feeds it
+     * (input.ia.bin). It is not the width rounded up to 16 pixels: the two differ for widths such as 225 or 289,
+     * where the NPU would read every row a little further off (a sheared picture). */
+    n->stride = (n->width * 3 + 15) / 16 * 16;
     int in_size = n->stride * n->height;
+    int wanted = npu.network_get_input_size ? npu.network_get_input_size(n->net) : in_size;
+    if (wanted != in_size)
+        return fail(f, "input", "the network's input buffer is %d bytes, not %d rows of %d bytes: it does not take %dx%d RGB pictures",
+                    wanted, n->height, n->stride, n->width, n->height);
     int out_size = npu.network_get_output_size(n->net);
     n->inbuf = npu.buffer_alloc(n->npu, in_size);
     n->outbuf = out_size > 0 ? npu.buffer_alloc(n->npu, out_size) : NULL;
@@ -1422,6 +1436,67 @@ static int cmd_models(const char *root)
     return rc;
 }
 
+/* ------------------------------------------------------------------------------------------------- libraries */
+
+static int is_shared_library_name(const struct dirent *e)
+{
+    const char *so = strstr(e->d_name, ".so");
+    return e->d_name[0] != '.' && so && (so[3] == 0 || so[3] == '.');
+}
+
+/* Opens every shared library in the folders as the dynamic loader would for a program (RTLD_NOW: every symbol and
+ * symbol version resolved), so a library the app is about to put on the board is known to load there. Libraries
+ * of the same folders are found through LD_LIBRARY_PATH, which the app sets for this call. Symbolic links are
+ * skipped: the file they point to is checked once. */
+static int cmd_check_libs(int count, char **dirs)
+{
+    text_t out = {0};
+    int ok = 0, failed = 0;
+    preload_libm();
+    for (int i = 0; i < count && !g_stop; i++) {
+        struct dirent **names = NULL;
+        int n = scandir(dirs[i], &names, is_shared_library_name, alphasort);
+        if (n < 0) {
+            text_add(&out, "{\"dir\":");
+            json_str(&out, dirs[i]);
+            text_add(&out, ",\"error\":");
+            json_str(&out, strerror(errno));
+            text_add(&out, "}");
+            emit(&out);
+            failed++;
+            continue;
+        }
+        for (int k = 0; k < n; k++) {
+            char path[PATH_MAX];
+            struct stat st;
+            snprintf(path, sizeof path, "%s/%s", dirs[i], names[k]->d_name);
+            free(names[k]);
+            if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
+                continue;
+            void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+            text_add(&out, "{\"lib\":");
+            json_str(&out, path);
+            if (handle) {
+                ok++;
+                dlclose(handle);
+                text_add(&out, ",\"ok\":true}");
+            } else {
+                const char *error = dlerror();
+                failed++;
+                text_add(&out, ",\"error\":");
+                json_str(&out, error ? error : "could not open");
+                text_add(&out, "}");
+            }
+            emit(&out);
+        }
+        free(names);
+    }
+    text_addf(&out, "{\"done\":true,\"ok\":%d,\"failed\":%d}", ok, failed);
+    emit(&out);
+    free(out.data);
+    return failed ? 3 : 0;
+}
+
 /* ------------------------------------------------------------------------------------------------- arguments */
 
 static const char USAGE[] =
@@ -1430,7 +1505,8 @@ static const char USAGE[] =
     "       topst-runner serve --model DIR [--npu 0|1]\n"
     "       topst-runner bench --model DIR [--npu 0|1] [--count 100]\n"
     "       topst-runner soak --model DIR [--npu 0|1] --seconds S [--every 5]\n"
-    "       topst-runner models [--root " DEFAULT_ROOT "]\n";
+    "       topst-runner models [--root " DEFAULT_ROOT "]\n"
+    "       topst-runner check-libs DIR...\n";
 
 typedef struct {
     const char *model, *root;
@@ -1553,6 +1629,11 @@ int main(int argc, char **argv)
         int rc = emit(&out) < 0 ? 1 : 0;
         free(out.data);
         return rc;
+    }
+    if (strcmp(command, "check-libs") == 0) {
+        if (argc < 3)
+            return usage_error(command, "the following arguments are required: DIR", NULL);
+        return cmd_check_libs(argc - 2, argv + 2);
     }
     if (strcmp(command, "monitor") && strcmp(command, "serve") && strcmp(command, "bench") && strcmp(command, "soak")
         && strcmp(command, "models")) {

@@ -37,6 +37,13 @@ public static class ComponentSteps
                 new("필요한 파일만 꺼내기", "압축 파일을 한 번 다 읽어서 조금 걸립니다", ["archive"], 15),
                 new("컴파일러가 도는지 확인", "작은 보드용 라이브러리를 하나 만들어 봅니다", ["smoke", "finish"], 3),
             ],
+            ComponentCatalog.BoardBuild =>
+            [
+                new("Arm 크로스 컴파일러 받기", "보드 도구를 설치할 때 받은 파일이 남아 있으면 다시 받지 않아요", ["download:toolchain"], 25, Bytes("toolchain")),
+                new("CMake · Ninja 받기", "공식 배포판 · CMake 4.5.1 · Ninja 1.13.2", ["download:cmake", "download:ninja"], 6, Bytes("cmake", "ninja")),
+                new("C/C++ 컴파일러 꺼내기", "보드 도구와 같은 파일은 함께 씁니다 · 압축 파일을 한 번 다 읽어서 조금 걸립니다", ["link", "archive", "unzip"], 15),
+                new("컴파일 도구가 도는지 확인", "작은 C++ 라이브러리를 보드용으로 만들어 봅니다", ["smoke", "finish"], 5),
+            ],
             ComponentCatalog.Zoo =>
             [
                 new("Python 패키지 받아 설치", "timm · Ultralytics · onnx · onnxslim 등 · 엔진과 따로 둡니다", ["extras", "prune"], 85, spec.Extras.Sum(e => e.Bytes)),

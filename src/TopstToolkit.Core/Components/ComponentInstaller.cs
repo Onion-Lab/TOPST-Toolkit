@@ -320,6 +320,7 @@ public sealed class ComponentInstaller
                 ComponentCatalog.Engine => await InstallEngineAsync(spec, staging, tracker, ct).ConfigureAwait(false),
                 ComponentCatalog.BoardTools => await InstallBoardToolsAsync(spec, staging, tracker, ct).ConfigureAwait(false),
                 ComponentCatalog.Zoo => await InstallZooAsync(spec, staging, tracker, ct).ConfigureAwait(false),
+                ComponentCatalog.BoardBuild => await InstallBoardBuildAsync(spec, staging, tracker, ct).ConfigureAwait(false),
                 _ => throw new NotSupportedException($"No installer for component '{id}'."),
             };
             var missing = spec.RequiredFiles.Where(f => !Exists(Path.Combine(staging, f))).ToList();
@@ -532,6 +533,183 @@ public sealed class ComponentInstaller
             throw new InvalidDataException("the board tools smoke test did not produce an AArch64 shared object");
         var version = await RunAsync(runner, gcc, ["--version"], "board-tools-version", probe, ct, environment).ConfigureAwait(false);
         return (version.StdoutLines.FirstOrDefault() ?? "gcc") + " | aarch64 shared object built";
+    }
+
+    // ------------------------------------------------------------------------------------------------ compile tools
+
+    /// <summary>
+    /// The compile tools for board libraries (design §5.10 ④⑤): the Arm toolchain's C and C++ parts in <c>gcc</c> (a short
+    /// folder: its C++ headers sit deep), CMake and Ninja next to it. The files the board tools took from the same archive
+    /// (the C compiler, glibc) become hard links to theirs, so the toolchain adds only its C++ part, about 300 MB. The
+    /// smoke test builds a small C++ library and a program that uses it with CMake and Ninja.
+    /// </summary>
+    private async Task<string> InstallBoardBuildAsync(ComponentSpec spec, string staging, IProgress<ComponentProgress> progress, CancellationToken ct)
+    {
+        var archive = spec.Archive ?? throw new InvalidDataException("the compile tools have no archive entry in the catalog");
+        // the small zips come in while the toolchain is linked and extracted
+        var zips = spec.Zips.Select(z => (Spec: z, File: FetchAsync(spec.Id, spec.Download(z.Download), progress, ct))).ToList();
+        var gcc = Directory.CreateDirectory(Path.Combine(staging, archive.To)).FullName;
+
+        Report(progress, spec.Id, "link", "보드 도구와 같은 파일은 함께 쓰도록 연결하는 중");
+        var (linked, sharedBytes) = LinkFrom(spec, archive, gcc);
+        var members = archive.Members.Where(m => !linked.Contains(m)).ToList();
+        var file = await FetchAsync(spec.Id, spec.Download(archive.Download), progress, ct).ConfigureAwait(false);
+        var tar = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "tar.exe");
+        if (!File.Exists(tar))
+            throw new FileNotFoundException("Windows tar.exe was not found (Windows 10 1803 or later has it)", tar);
+        var runner = new ToolRunner(new EngineLayout(staging, staging));
+        Report(progress, spec.Id, "archive", "C/C++ 컴파일러 꺼내는 중 (압축 파일을 한 번 다 읽어서 조금 걸립니다)");
+        // without the archive's long top folder: straight into gcc
+        await RunAsync(runner, tar, ["-xf", file, "-C", gcc, "--strip-components", "1", .. members.Select(m => archive.Root + "/" + m)],
+            "board-build-tar", staging, ct).ConfigureAwait(false);
+        foreach (var rename in archive.Renames)
+            if (File.Exists(Native(gcc, rename.From)))
+                File.Move(Native(gcc, rename.From), Native(gcc, rename.To), overwrite: true);
+        foreach (var alias in archive.Aliases)
+        {
+            if (!File.Exists(Native(gcc, alias.From)) || File.Exists(Native(gcc, alias.To)))
+                continue;
+            if (HardLink.Create(Native(gcc, alias.To), Native(gcc, alias.From)))
+                sharedBytes += new FileInfo(Native(gcc, alias.From)).Length;
+            else
+                File.Copy(Native(gcc, alias.From), Native(gcc, alias.To));
+        }
+        // the size in 설정 › 구성 요소 is what the component adds to the disk
+        _sharedBytes[spec.Id] = sharedBytes;
+
+        Report(progress, spec.Id, "unzip", "CMake · Ninja 꺼내는 중");
+        foreach (var (zip, fetch) in zips)
+            ExtractZip(await fetch.ConfigureAwait(false), zip, Path.Combine(staging, zip.To));
+
+        Report(progress, spec.Id, "smoke", "작은 C++ 라이브러리를 보드용으로 만들어 보는 중");
+        var tools = new Board.BuildTools(staging);
+        var probe = Directory.CreateDirectory(Path.Combine(CacheDirectory, "smoke-build")).FullName;
+        var source = Directory.CreateDirectory(Path.Combine(probe, "src")).FullName;
+        foreach (var (name, text) in ProbeProject)
+            await File.WriteAllTextAsync(Path.Combine(source, name), text, ct).ConfigureAwait(false);
+        var work = Path.Combine(probe, "work");
+        if (Directory.Exists(work))
+            Directory.Delete(work, recursive: true);
+        Board.LibraryBuildOutput built;
+        try
+        {
+            built = await Board.BoardLibraryBuild.BuildAsync(tools, Board.SourceFolder.Inspect(source), work, null, null, null, ct).ConfigureAwait(false);
+        }
+        catch (Board.BoardLibraryException e)
+        {
+            throw new InvalidOperationException($"the compile tools smoke test failed ({e.Stage}): {e.Help} {e.Detail}".Trim(), e);
+        }
+        var library = built.Libraries.Select(f => ElfLibraryOf(f)).FirstOrDefault(l => l?.SoName == "libtopstprobe.so.1");
+        if (library is null || !library.Needed.Contains("libstdc++.so.6"))
+            throw new InvalidDataException("the compile tools smoke test did not produce an AArch64 C++ shared library");
+        var gccVersion = await RunAsync(runner, tools.CxxCompiler, ["--version"], "board-build-gcc", probe, ct).ConfigureAwait(false);
+        var cmakeVersion = await RunAsync(runner, tools.Cmake, ["--version"], "board-build-cmake", probe, ct).ConfigureAwait(false);
+        var ninjaVersion = await RunAsync(runner, tools.Ninja, ["--version"], "board-build-ninja", probe, ct).ConfigureAwait(false);
+        return $"{gccVersion.StdoutLines.FirstOrDefault() ?? "g++"} | {cmakeVersion.StdoutLines.FirstOrDefault() ?? "cmake"} | ninja {ninjaVersion.StdoutLines.FirstOrDefault()} | aarch64 C++ shared library built";
+    }
+
+    private static Board.ElfLibrary? ElfLibraryOf(string file) => Board.ElfLibrary.TryParse(File.ReadAllBytes(file));
+
+    /// <summary>
+    /// A C++ library with a static C part inside (libm), and a C program that uses it: the compilers, the archiver, both
+    /// kinds of linking and the C++ library's second name (<c>libstdc++.so.6</c>, which the program's link looks for).
+    /// </summary>
+    private static readonly (string Name, string Text)[] ProbeProject =
+    [
+        ("CMakeLists.txt", """
+            cmake_minimum_required(VERSION 3.10)
+            project(topstprobe VERSION 1.0 LANGUAGES C CXX)
+            add_library(probecore STATIC core.c)
+            target_link_libraries(probecore PUBLIC m)
+            add_library(topstprobe probe.cpp)
+            target_link_libraries(topstprobe PRIVATE probecore)
+            set_target_properties(topstprobe PROPERTIES VERSION 1.0.0 SOVERSION 1)
+            add_executable(probeapp app.c)
+            target_link_libraries(probeapp PRIVATE topstprobe)
+            install(TARGETS topstprobe LIBRARY DESTINATION lib)
+
+            """),
+        ("core.c", "#include <math.h>\nint probe_core(double x) { return (int)sqrt(x); }\n"),
+        ("probe.cpp", """
+            #include <algorithm>
+            #include <string>
+            #include <vector>
+            extern "C" int probe_core(double x);
+            extern "C" int topst_probe(const char* text)
+            {
+                std::vector<std::string> words{text, "board"};
+                std::sort(words.begin(), words.end());
+                return static_cast<int>(words.front().size()) + probe_core(static_cast<double>(words.size()));
+            }
+
+            """),
+        ("app.c", "int topst_probe(const char* text);\nint main(void) { return topst_probe(\"npu\") > 0 ? 0 : 1; }\n"),
+    ];
+
+    /// <summary>
+    /// Hard links to the files another component took from the same archive (<see cref="ArchiveSpec.LinkFrom"/>): the same
+    /// bytes, stored once. Returns the members they cover; none when that component is missing, not current, from another
+    /// file, or a link cannot be made (another drive, a file system without links): those members are extracted then.
+    /// </summary>
+    private (HashSet<string> Members, long Bytes) LinkFrom(ComponentSpec spec, ArchiveSpec archive, string target)
+    {
+        var none = (new HashSet<string>(StringComparer.Ordinal), 0L);
+        if (archive.LinkFrom is not { } other || _catalog.Components.FirstOrDefault(c => c.Id == other) is not { Archive: { } theirs } source
+            || !IsCurrent(other) || !Same(source.Download(theirs.Download).Sha256, spec.Download(archive.Download).Sha256))
+            return none;
+        var root = theirs.To.Length > 0 ? Path.Combine(FolderOf(other), theirs.To) : Path.Combine(FolderOf(other), theirs.Root);
+        if (!Directory.Exists(root))
+            return none;
+        var made = new List<string>();
+        long bytes = 0;
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            {
+                var link = Path.Combine(target, Path.GetRelativePath(root, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+                if (!HardLink.Create(link, file))
+                    throw new IOException("no hard link: " + link);
+                made.Add(link);
+                bytes += new FileInfo(file).Length;
+            }
+            return (theirs.Members.Where(archive.Members.Contains).ToHashSet(StringComparer.Ordinal), bytes);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            foreach (var link in made)
+                try { File.Delete(link); } catch (Exception d) when (d is IOException or UnauthorizedAccessException) { }
+            return none;
+        }
+    }
+
+    /// <summary>Bytes of a component's files that are hard links (stored once, counted by the component they came from).</summary>
+    private readonly ConcurrentDictionary<string, long> _sharedBytes = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The members of a zip (without its top folder) into a folder; <c>dir/*</c> takes the whole folder.</summary>
+    private static void ExtractZip(string zipFile, ZipSpec spec, string target)
+    {
+        var prefix = spec.Root.Length > 0 ? spec.Root.TrimEnd('/') + "/" : "";
+        var full = Path.GetFullPath(target) + Path.DirectorySeparatorChar;
+        using var zip = ZipFile.OpenRead(zipFile);
+        var taken = 0;
+        foreach (var entry in zip.Entries)
+        {
+            var name = entry.FullName.Replace('\\', '/');
+            if (!name.StartsWith(prefix, StringComparison.Ordinal) || name.EndsWith('/'))
+                continue;
+            var relative = name[prefix.Length..];
+            if (!spec.Members.Any(m => m.EndsWith("/*", StringComparison.Ordinal) ? relative.StartsWith(m[..^1], StringComparison.Ordinal) : relative == m))
+                continue;
+            var path = Path.GetFullPath(Path.Combine(target, relative.Replace('/', Path.DirectorySeparatorChar)));
+            if (!path.StartsWith(full, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"{Path.GetFileName(zipFile)}: an entry leaves its folder ({name})");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            entry.ExtractToFile(path, overwrite: true);
+            taken++;
+        }
+        if (taken == 0)
+            throw new InvalidDataException($"{Path.GetFileName(zipFile)} has none of the files the catalog names");
     }
 
     // ------------------------------------------------------------------------------------------------ the model zoo
@@ -1084,7 +1262,7 @@ public sealed class ComponentInstaller
         {
             Id = spec.Id, InstalledAt = DateTimeOffset.Now, App = _appVersion,
             Downloads = spec.Downloads.ToDictionary(d => d.Id, d => d.Sha256), Locks = LockHashes(spec), Smoke = smoke,
-            Files = files.Count, Bytes = files.Sum(f => f.Length),
+            Files = files.Count, Bytes = Math.Max(0, files.Sum(f => f.Length) - (_sharedBytes.TryRemove(spec.Id, out var shared) ? shared : 0)),
         };
         File.WriteAllText(Path.Combine(folder, InstalledComponent.FileName), JsonSerializer.Serialize(record, new JsonSerializerOptions { WriteIndented = true }));
     }
