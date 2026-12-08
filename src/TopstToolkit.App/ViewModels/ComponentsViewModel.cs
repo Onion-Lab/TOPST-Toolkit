@@ -61,7 +61,7 @@ public partial class ComponentRowViewModel : ObservableObject
     public string DownloadText => ComponentSteps.Size(Spec.DownloadBytes);
     public string InstalledSizeText => ComponentSteps.Size(Spec.InstalledBytes);
     public IReadOnlyList<SourceRow> Sources { get; }
-    public IconGlyph Glyph => Spec.Id switch { ComponentCatalog.BoardTools => IconGlyph.Chip, ComponentCatalog.Zoo => IconGlyph.Grid, _ => IconGlyph.Package };
+    public IconGlyph Glyph => Spec.Id switch { ComponentCatalog.BoardTools => IconGlyph.Chip, ComponentCatalog.Zoo => IconGlyph.Grid, ComponentCatalog.BoardBuild => IconGlyph.Terminal, _ => IconGlyph.Package };
 
     /// <summary>Picked for the install. The engine cannot be left out; what is there already is not installed again.</summary>
     [ObservableProperty]
@@ -359,7 +359,11 @@ public partial class ComponentsViewModel : ObservableObject, IPageViewModel
     {
         if (row is null || _installer is null || IsInstalling)
             return;
-        if (!_services.Dialogs.Confirm("다시 설치", $"{Korean.Object(row.Title)} 공식 출처에서 다시 받아 설치합니다. 받아 둔 파일이 있으면 그것을 씁니다. 계속할까요?"))
+        if (!_services.Dialogs.Confirm(new ConfirmRequest($"{Korean.Object(row.Title)} 다시 설치할까요?", "공식 출처에서 다시 받아 설치해요. 받아 둔 파일이 있으면 그것을 써요.")
+            {
+                ConfirmText = "다시 설치",
+                Glyph = IconGlyph.Download,
+            }))
             return;
         _shell.ShowComponents();
         await RunAsync([row]);
@@ -386,7 +390,7 @@ public partial class ComponentsViewModel : ObservableObject, IPageViewModel
             Notice = "빌드가 끝난 뒤에 지울 수 있어요.";
             return;
         }
-        if (!_services.Dialogs.Confirm("구성 요소 지우기", $"{Korean.Object(row.Title)} 지웁니다. 필요하면 다시 설치할 수 있어요. 지울까요?"))
+        if (!_services.Dialogs.Confirm($"{Korean.Object(row.Title)} 지울까요?", "필요하면 다시 설치할 수 있어요.", "지우기", danger: true))
             return;
         var error = await ComponentRuns.RemoveAsync(_installer, row.Id);
         Notice = error is null ? RightsDeclined : error.Length > 0 ? "지우지 못했어요. 그 파일을 쓰는 프로그램이 있는지 확인해 주세요." : "";
@@ -410,7 +414,7 @@ public partial class ComponentsViewModel : ObservableObject, IPageViewModel
     {
         if (_installer is null || IsInstalling)
             return;
-        if (!_services.Dialogs.Confirm("받아 둔 파일 지우기", $"다시 설치할 때 쓰려고 남겨 둔 파일({KeptText})을 지웁니다. 설치된 구성 요소는 그대로입니다. 지울까요?"))
+        if (!_services.Dialogs.Confirm("받아 둔 파일을 지울까요?", $"다시 설치할 때 쓰려고 남겨 둔 파일({KeptText})이에요. 설치된 구성 요소는 그대로예요.", "지우기", danger: true))
             return;
         var error = await ComponentRuns.DeleteKeptAsync(_installer);
         Notice = error is null ? RightsDeclined : error.Length > 0 ? "일부 파일을 지우지 못했어요." : "";
@@ -496,8 +500,13 @@ public partial class ComponentsViewModel : ObservableObject, IPageViewModel
             ShowLocationNote($"그 드라이브에 빈 공간이 모자라요. 필요한 공간 {ComponentSteps.Size(stored)}, 남은 공간 {ComponentSteps.Size(free)}.", warning: true);
             return;
         }
-        if (!_services.Dialogs.Confirm("설치 위치 바꾸기",
-                $"설치된 구성 요소와 받아 둔 파일({ComponentSteps.Size(stored)})을 새 위치로 옮깁니다.\n{target}\n\n옮기는 동안에는 빌드할 수 없어요. 계속할까요?"))
+        if (!_services.Dialogs.Confirm(new ConfirmRequest("설치 위치를 바꿀까요?",
+                $"설치된 구성 요소와 받아 둔 파일({ComponentSteps.Size(stored)})을 새 위치로 옮겨요. 옮기는 동안에는 빌드할 수 없어요.")
+            {
+                ConfirmText = "옮기기",
+                Glyph = IconGlyph.Folder,
+                Facts = [new ConfirmFact("새 위치", "", target)],
+            }))
             return;
         IsMoving = true;
         _shell.BeginTask("구성 요소 옮기는 중", target);
@@ -827,8 +836,23 @@ public partial class ComponentsViewModel : ObservableObject, IPageViewModel
     {
         ComponentCatalog.Engine => EngineSmoke(smoke),
         ComponentCatalog.Zoo => ZooSmoke(smoke),
+        ComponentCatalog.BoardBuild => BuildSmoke(smoke),
         _ => "Arm GNU-A 9.2-2019.12 (net.so에 쓰는 파일만)",
     };
+
+    /// <summary>
+    /// "aarch64-none-linux-gnu-g++.exe (GNU Toolchain … (arm-9.10)) 9.2.1 20191025 | cmake version 4.5.1 | ninja 1.13.2 | …"
+    /// as "gcc 9.2.1 · CMake 4.5.1 · Ninja 1.13.2".
+    /// </summary>
+    private static string BuildSmoke(string? smoke)
+    {
+        if (smoke is null)
+            return "Arm GNU-A 9.2-2019.12 (C/C++) · CMake · Ninja";
+        var gcc = System.Text.RegularExpressions.Regex.Match(smoke, @"\)\s+(\d+\.\d+\.\d+)\b");
+        var cmake = System.Text.RegularExpressions.Regex.Match(smoke, @"cmake version (\S+)");
+        var ninja = System.Text.RegularExpressions.Regex.Match(smoke, @"ninja (\d[\w.]*)");
+        return $"gcc {(gcc.Success ? gcc.Groups[1].Value : "9.2")} (C/C++) · CMake {(cmake.Success ? cmake.Groups[1].Value : "?")} · Ninja {(ninja.Success ? ninja.Groups[1].Value : "?")}";
+    }
 
     /// <summary>"timm 1.0.30 ultralytics 8.4.216 onnx 1.17.0 onnxslim 0.1.99" as "timm 1.0.30 · Ultralytics 8.4.216 · onnx 1.17.0 · onnxslim 0.1.99".</summary>
     private static string ZooSmoke(string? smoke)
@@ -850,6 +874,8 @@ public partial class ComponentsViewModel : ObservableObject, IPageViewModel
             return EngineSmoke(smoke);
         if (id == ComponentCatalog.Zoo)
             return ZooSmoke(smoke) + (smoke is null ? "" : " · 불러 보기 확인");
+        if (id == ComponentCatalog.BoardBuild)
+            return BuildSmoke(smoke) + (smoke?.Contains("shared library built", StringComparison.Ordinal) == true ? " · 보드용 C++ 라이브러리 빌드 확인" : "");
         if (smoke is null)
             return ContentsOf(id, smoke);
         var version = System.Text.RegularExpressions.Regex.Match(smoke, @"\)\s+(\d+\.\d+\.\d+)\b");
@@ -892,6 +918,9 @@ public partial class ComponentsViewModel : ObservableObject, IPageViewModel
             foreach (var d in spec.Downloads)
                 rows.Add(new SourceRow(d.Name, new Uri(d.Url).Host.Replace("developer.", "", StringComparison.Ordinal).Split('.')[0] switch { "arm" => "Arm", var h => h },
                     d.License, d.LicenseUrl, ComponentSteps.Size(d.Bytes)));
+            if (spec.Id == ComponentCatalog.BoardBuild)
+                for (var i = 0; i < rows.Count; i++)
+                    rows[i] = rows[i] with { Origin = rows[i].Origin == "github" ? "GitHub 공식 릴리스" : rows[i].Origin };
         }
         return rows;
     }

@@ -36,11 +36,16 @@ public class DialogService
         return dialog.ShowDialog(Owner) == true ? dialog.FolderName : null;
     }
 
-    /// <summary>A yes/no question before something that cannot be undone.</summary>
-    public virtual bool Confirm(string title, string message) =>
-        (Owner is { } owner
-            ? MessageBox.Show(owner, message, title, MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel)
-            : MessageBox.Show(message, title, MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel)) == MessageBoxResult.OK;
+    /// <summary>A yes/no question before something that cannot be undone: the question, a sentence under it, the button's verb.</summary>
+    /// <param name="danger">Something goes for good: a red button, and Enter answers "취소".</param>
+    public bool Confirm(string title, string message, string confirmText = "확인", bool danger = false) =>
+        Confirm(new ConfirmRequest(title, message) { ConfirmText = confirmText, Danger = danger });
+
+    /// <summary>
+    /// A yes/no question in the app's own dialog (Dialogs\ConfirmWindow), over the dimmed window: true when the user
+    /// pressed the button that goes ahead.
+    /// </summary>
+    public virtual bool Confirm(ConfirmRequest request) => new Dialogs.ConfirmWindow(request, Owner).ShowDialog() == true;
 
     /// <summary>Opens a folder in File Explorer, or selects a file in its folder.</summary>
     public virtual void ShowInExplorer(string path)

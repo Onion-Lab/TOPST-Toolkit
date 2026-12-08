@@ -87,7 +87,7 @@ internal static class ScreenCapture
         public override string? PickFile(string title, string filter) => null;
         public override IReadOnlyList<string> PickImages() => [];
         public override string? PickFolder(string title, string? initial = null) => Folder;
-        public override bool Confirm(string title, string message) => true;
+        public override bool Confirm(ConfirmRequest request) => true;
         public override void ShowInExplorer(string path) { }
         public override void OpenWithShell(string path) { }
         public override void OpenUrl(string url) { }
