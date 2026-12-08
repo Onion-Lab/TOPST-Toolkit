@@ -2,9 +2,13 @@
 run, what is stuck behind them, where the model can be cut, and the part of the graph worth drawing.
 
     python graph_model.py --toolkit <toolkit root> --out <json> --model <file.onnx> [--layers <json>] [--depth 2]
+                          [--bad-types <operator type> ...]
 
---layers  the incompatible layers of the converter's compatibility table: [{"name", "type", "description"}, ...].
-          Without it every operator is taken as runnable (the drawing shows the end of the model).
+--layers     the incompatible layers of the converter's compatibility table: [{"name", "type", "description"}, ...].
+             Without it every operator is taken as runnable (the drawing shows the end of the model).
+--bad-types  operator types the converter's model reader stopped at ("not supported layer (MatMul)"): every operator
+             of these types is taken as one the NPU cannot run. The reader stops at the first one it meets, so the
+             compatibility table of such a model never comes; the app finds the rest by checking the NPU part again.
 
 Words used below
   bad       an operator the NPU cannot run (a layer of --layers, matched by name)
@@ -13,7 +17,15 @@ Words used below
             leaving out those that sit behind another frontier operator (a cut removes everything behind it)
   verdict   clean    nothing to cut
             tail     everything bad is in a tail without learned layers: cut at the frontier and it is gone
-            blocked  cutting would throw away learned layers (or there is nothing runnable in front): no cut helps
+            split    what cannot run sits in the middle: the NPU runs the part in front of it (its "split"), the rest
+                     runs on the board's CPU with ONNX Runtime (design section 11, 2026-12-08)
+            blocked  cutting would throw away learned layers and no NPU part could be found, or there is nothing
+                     runnable in front: no cut helps
+  split     the NPU part of a split model: every operator that does not depend on a bad one, minus the operators
+            that only move values (Reshape, Split, Transpose ...) at its border, so that every tensor it hands over is
+            a 4-dimensional feature map. Its "nodes" are the operators whose results the rest reads.
+  cpuMs     what the board's CPU (one Cortex-A53 thread, ONNX Runtime) needs for a part of the model, estimated from
+            its multiply-accumulates and the values its other operators write (CPU_NS_PER_MAC, CPU_NS_PER_ELEMENT)
 
 Uses onnx from <runtime>/extras/onnx and never imports enlight (the two cannot share a process).
 """
@@ -31,6 +43,19 @@ LEARNED_SHARE_LIMIT = 0.01
 MAX_DRAWN = 260
 # a model this small is drawn whole, without a folded front part
 DRAW_ALL_UP_TO = 60
+# operators that only move values: the NPU part of a split does not hand over what one of them produces
+SHAPE_OPS = {"Reshape", "Transpose", "Split", "Slice", "Flatten", "Squeeze", "Unsqueeze", "Gather", "Shape", "Cast",
+             "Expand", "Tile", "Identity", "Dropout"}
+# The board's CPU with ONNX Runtime 1.32 on one Cortex-A53 thread (measured 2026-12-08): yolo26n's part behind the NPU
+# 880 ms (1.293 G multiply-accumulates, 29.6 M values written by the other operators), all of yolo26n on the CPU
+# 1812 ms (2.740 G, 50.2 M; the formula says 1759), yolov8m's box maths behind the NPU 88 ms (0.0005 G, 10.5 M),
+# mobilenetv2-10's 0.3 ms. Conv was 639 ms of the 880 in ONNX Runtime's profile, which fits the first number.
+CPU_NS_PER_MAC = 0.488
+CPU_NS_PER_ELEMENT = 8.4
+# what the written model does with every NPU output before the model's own operators read it: Slice (the channel
+# padding), Transpose or Reshape (the model's layout), DequantizeLinear (to float)
+HANDOVER_PASSES = 3
+MAC_OPS = ("Conv", "ConvTranspose", "MatMul", "Gemm")
 
 
 def norm(name):
@@ -146,6 +171,178 @@ def away_stats(graph, away):
     return {"ops": sum(1 for i in away if not graph.is_const[i]), "weightValues": weights, "weightLayers": layers}
 
 
+def tensor_readers(graph):
+    """Tensor name -> the (non-constant) operators that read it."""
+    readers = {}
+    for i, n in enumerate(graph.nodes):
+        if graph.is_const[i]:
+            continue
+        for x in n.input:
+            if x:
+                readers.setdefault(x, []).append(i)
+    return readers
+
+
+def crossing_tensors(graph, part, readers):
+    """What a part of the model hands over: [(tensor, producer)] read by an operator outside the part, or an output of
+    the model, in the order of the model file."""
+    outputs = set(name for name, _ in graph.outputs)
+    crossing = []
+    for i in sorted(part):
+        for o in graph.nodes[i].output:
+            if o and (o in outputs or any(r not in part for r in readers.get(o, []))):
+                crossing.append((o, i))
+    return crossing
+
+
+def rest_of(graph, handed):
+    """The operators the model's outputs need behind the tensors in `handed` (those come from the NPU)."""
+    seen, nodes = set(), set()
+    stack = [name for name, _ in graph.outputs]
+    while stack:
+        t = stack.pop()
+        if t in seen or t in handed:
+            continue
+        seen.add(t)
+        p = graph.produced.get(t)
+        if p is None or graph.is_const[p] or p in nodes:
+            continue
+        nodes.add(p)
+        stack.extend(x for x in graph.nodes[p].input if x)
+    return nodes
+
+
+def _prod(values):
+    total = 1
+    for v in values:
+        total *= int(v)
+    return total
+
+
+class Costs(object):
+    """Multiply-accumulates and written values per operator, for the estimate of the board's CPU time."""
+
+    def __init__(self, graph, shapes, init_dims):
+        self.graph, self.shapes, self.init_dims = graph, shapes, init_dims
+
+    def dims(self, name):
+        d = self.shapes.get(name)
+        if d is None:
+            d = self.init_dims.get(name)
+        return d if d is not None and None not in d else None
+
+    def macs(self, i):
+        n = self.graph.nodes[i]
+        if n.op_type not in MAC_OPS or not n.output:
+            return 0
+        out = self.dims(n.output[0])
+        if out is None:
+            return None
+        if n.op_type in ("Conv", "ConvTranspose"):
+            w = self.dims(n.input[1]) if len(n.input) > 1 else None
+            if w is None or len(w) < 2:
+                return None
+            if n.op_type == "Conv":
+                return _prod(out) * _prod(w[1:])
+            x = self.dims(n.input[0])         # every input value meets (outputs / groups) x kernel weights
+            return None if x is None else _prod(x) * _prod(w[1:])
+        a = self.dims(n.input[0])
+        if not a:
+            return None
+        k = a[-1]
+        if n.op_type == "Gemm" and any(at.name == "transA" and at.i for at in n.attribute):
+            k = a[0]
+        return _prod(out) * k
+
+    def elements(self, i):
+        n = self.graph.nodes[i]
+        if n.op_type in MAC_OPS:
+            return 0
+        total = 0
+        for o in n.output:
+            if o:
+                d = self.dims(o)
+                if d is None:
+                    return None
+                total += _prod(d)
+        return total
+
+    def total_macs(self, nodes):
+        total = 0
+        for i in nodes:
+            m = self.macs(i)
+            if m is None:
+                return None
+            total += m
+        return total
+
+    def cpu_ms(self, nodes, handed=()):
+        """The estimate for `nodes` on the board's CPU after the NPU handed over the tensors in `handed`; None when a
+        size is not known."""
+        macs = elements = 0
+        for i in nodes:
+            m, e = self.macs(i), self.elements(i)
+            if m is None or e is None:
+                return None
+            macs += m
+            elements += e
+        for t in handed:
+            d = self.dims(t)
+            if d is None:
+                return None
+            elements += HANDOVER_PASSES * _prod(d)
+        return round((macs * CPU_NS_PER_MAC + elements * CPU_NS_PER_ELEMENT) / 1e6, 2)
+
+
+def find_split(graph, behind, readers, costs):
+    """The NPU part of a model whose bad operators sit in the middle (see "split" above), or None."""
+    real = [i for i in range(graph.count) if not graph.is_const[i]]
+    part = set(i for i in real if i not in behind)
+    while part:
+        drop = set()
+        for tensor, i in crossing_tensors(graph, part, readers):
+            dims = costs.dims(tensor)
+            if graph.nodes[i].op_type in SHAPE_OPS or dims is None or len(dims) != 4:
+                drop.add(i)
+        if not drop:
+            break
+        part -= drop | graph.reach(drop, graph.children)
+    if not part:
+        return None
+    crossing = crossing_tensors(graph, part, readers)
+    producers = sorted(set(i for _, i in crossing))
+    npu = set(producers) | graph.reach(producers, graph.parents)
+    handed = set(t for t, _ in crossing)
+    rest = rest_of(graph, handed)
+    if not rest or not any(graph.weight_values(i) for i in npu):
+        return None
+    inputs = set(v.name for v in graph.model.graph.input)
+    if any(x in inputs for i in rest for x in graph.nodes[i].input):
+        return None                     # the rest reads the picture itself, which the NPU does not hand over
+    return {
+        "nodes": [graph.names[i] for i in producers],
+        "tensors": [{"name": t, "shape": costs.dims(t), "node": graph.names[i]} for t, i in crossing],
+        "npuOps": len(npu),
+        "cpuOps": len(rest),
+        "npuMacs": costs.total_macs(npu),
+        "cpuMacs": costs.total_macs(rest),
+        "cpuMs": costs.cpu_ms(rest, handed),
+        "rest": rest,
+    }
+
+
+def blocking_groups(graph, bad):
+    """The operators that cannot run, by type: how many, and whether learned layers lie behind one of them."""
+    groups = {}
+    for i in sorted(bad):
+        op = graph.nodes[i].op_type
+        group = groups.setdefault(op, {"op": op, "count": 0, "middle": False})
+        group["count"] += 1
+        if not group["middle"] and any(graph.weight_values(j) for j in graph.reach([i], graph.children)):
+            group["middle"] = True
+    return list(groups.values())
+
+
 def find_yolo_v8(graph):
     """The exported YOLOv8 head, as prepare_yolo.py finds it: [(class conv index, box conv index)] largest grid first."""
     from prepare_yolo import dims_of as dims, find_v8_head
@@ -222,8 +419,10 @@ def main(args):
         shapes = {v.name: dims_of(v) for v in inferred.graph.value_info}
     except Exception as exc:  # the drawing works without sizes
         result["problems"].append("shape inference failed: %s" % (str(exc).splitlines()[0] if str(exc) else type(exc).__name__))
-    for o in model.graph.output:
+    for o in list(model.graph.output) + list(model.graph.input):
         shapes[o.name] = dims_of(o)
+    costs = Costs(graph, shapes, dict((t.name, list(t.dims)) for t in model.graph.initializer))
+    readers = tensor_readers(graph)
 
     def shape_of(i):
         out = graph.nodes[i].output[0] if graph.nodes[i].output else None
@@ -231,6 +430,11 @@ def main(args):
 
     real = [i for i in range(graph.count) if not graph.is_const[i]]
     bad, unmapped = match_layers(graph, layers)
+    bad_types = set(args.bad_types or [])
+    for i in real:
+        op = graph.nodes[i].op_type
+        if op in bad_types and i not in bad:
+            bad[i] = {"name": None, "type": op, "description": "not supported layer (%s)" % op}
     blocked = graph.reach(bad.keys(), graph.children) - set(bad)
     behind = set(bad) | blocked                       # never reaches the NPU as the model is
     runnable = [i for i in real if i not in behind]
@@ -244,6 +448,7 @@ def main(args):
 
     verdict, reason = "clean", None
     gone, dropped = set(), set()
+    split = None
     if bad:
         gone, dropped = cut_effect(graph, frontier)
         stats = away_stats(graph, gone | dropped)
@@ -252,6 +457,9 @@ def main(args):
             verdict, reason = "blocked", "front"
         elif share > LEARNED_SHARE_LIMIT:
             verdict, reason = "blocked", "learned"
+            split = find_split(graph, behind, readers, costs)
+            if split is not None:
+                verdict = "split"
         else:
             verdict = "tail"
     elif unmapped:
@@ -287,15 +495,24 @@ def main(args):
             proposal = {"kind": "ssd", "decoder": "ssd", "nodes": list(ssd)}
     if proposal is None and verdict == "tail":
         proposal = {"kind": "frontier", "decoder": None, "nodes": list(frontier)}
-    if proposal is not None:
+    if proposal is None and verdict == "split":
+        proposal = {"kind": "split", "decoder": None, "nodes": [graph.produced[t["name"]] for t in split["tensors"]]}
+        proposal["nodes"] = sorted(set(proposal["nodes"]))
+    if proposal is not None and proposal["kind"] == "split":
+        proposal["away"] = away_stats(graph, split["rest"])
+        proposal["kept"] = split["npuOps"]
+        proposal["cpuMs"] = split["cpuMs"]
+    elif proposal is not None:
         p_gone, p_dropped = cut_effect(graph, proposal["nodes"])
         proposal["away"] = away_stats(graph, p_gone | p_dropped)
         proposal["kept"] = len(real) - proposal["away"]["ops"]
-        if verdict == "blocked" and proposal["kind"] == "yolo-v8":
+        handed = set(o for i in proposal["nodes"] for o in graph.nodes[i].output if o)
+        proposal["cpuMs"] = costs.cpu_ms(rest_of(graph, handed), handed)
+        if verdict in ("blocked", "split") and proposal["kind"] == "yolo-v8":
             # the known head sits in front of everything bad: cutting there is fine whatever lies behind
             stats = proposal["away"]
             if (stats["weightValues"] / float(total_weights) if total_weights else 0.0) <= LEARNED_SHARE_LIMIT:
-                verdict, reason = "tail", None
+                verdict, reason, split = "tail", None, None
 
     # ---- the part worth drawing
     depth = max(0, args.depth)
@@ -356,12 +573,25 @@ def main(args):
     edges = [[ids[p], ids[i]] for i in order for p in graph.parents[i] if p in ids]
     outputs = [{"name": name, "shape": shapes.get(name), "node": ids.get(p)} for name, p in graph.outputs]
 
+    split_out = None
+    if split is not None:
+        ordered = sorted(split["rest"])
+        split_out = dict((k, v) for k, v in split.items() if k != "rest")
+        known = [m for m in (split["npuMacs"], split["cpuMacs"]) if m is not None]
+        split_out["npuShare"] = (round(split["npuMacs"] / float(sum(known)), 4)
+                                 if len(known) == 2 and sum(known) > 0 else None)
+        split_out["ticks"] = [round((k + 0.5) / len(ordered), 4) for k, i in enumerate(ordered) if i in bad]
+        split_out["blocking"] = blocking_groups(graph, bad)
+
     result.update({
         "ok": True,
         "ops": len(real),
         "weightValues": total_weights,
         "verdict": verdict,
         "reason": reason,
+        "split": split_out,
+        "allCpuMs": costs.cpu_ms(real),
+        "outputsCpuMs": costs.cpu_ms([], [name for name, _ in graph.outputs]),
         "bad": [{"node": graph.names[i], "op": graph.nodes[i].op_type, "layer": bad[i].get("name"), "type": bad[i].get("type"),
                  "description": bad[i].get("description"), "id": ids.get(i)} for i in sorted(bad)],
         "unmapped": unmapped,
@@ -385,4 +615,5 @@ if __name__ == "__main__":
     ap.add_argument("--model", required=True, help=".onnx file")
     ap.add_argument("--layers", default=None, help="JSON file: the incompatible layers of the compatibility table")
     ap.add_argument("--depth", type=int, default=2, help="how many operators in front of the last supported points to draw")
+    ap.add_argument("--bad-types", nargs="*", default=[], help="operator types the converter's model reader stopped at")
     sys.exit(run(main, ap.parse_args()))

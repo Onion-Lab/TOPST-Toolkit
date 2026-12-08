@@ -165,7 +165,10 @@ public sealed class ModelGraphReport
     /// <summary>Operators of the model file (constants not counted).</summary>
     [JsonPropertyName("ops")] public int Ops { get; init; }
     [JsonPropertyName("weightValues")] public long WeightValues { get; init; }
-    /// <summary><c>clean</c>, <c>tail</c> (cut at the frontier and everything bad is gone) or <c>blocked</c>.</summary>
+    /// <summary>
+    /// <c>clean</c>, <c>tail</c> (cut at the frontier and everything bad is gone), <c>split</c> (what cannot run sits in
+    /// the middle: the NPU runs the part in front of it, ONNX Runtime the rest on the board's CPU) or <c>blocked</c>.
+    /// </summary>
     [JsonPropertyName("verdict")] public string Verdict { get; init; } = "";
     /// <summary>Why blocked: <c>learned</c> (learned layers behind the cut) or <c>front</c> (nothing runnable in front).</summary>
     [JsonPropertyName("reason")] public string? Reason { get; init; }
@@ -177,8 +180,51 @@ public sealed class ModelGraphReport
     [JsonPropertyName("frontier")] public List<string> Frontier { get; init; } = [];
     [JsonPropertyName("frontierAway")] public GraphAway? FrontierAway { get; init; }
     [JsonPropertyName("proposal")] public GraphProposal? Proposal { get; init; }
+    /// <summary>For <c>split</c>: the NPU part and what the board's CPU does behind it.</summary>
+    [JsonPropertyName("split")] public GraphSplit? Split { get; init; }
+    /// <summary>The whole model on the board's CPU (one thread, ONNX Runtime), estimated in ms; null when a size is not known.</summary>
+    [JsonPropertyName("allCpuMs")] public double? AllCpuMs { get; init; }
     [JsonPropertyName("graph")] public GraphDrawing Graph { get; init; } = new();
     [JsonPropertyName("problems")] public List<string> Problems { get; init; } = [];
+}
+
+/// <summary>
+/// The NPU part of a split model (graph_model.py, design §11 2026-12-08): every operator that does not depend on one the
+/// NPU cannot run, without the operators that only move values at its border.
+/// </summary>
+public sealed class GraphSplit
+{
+    /// <summary>The operators whose results the rest reads: the outputs of the NPU part.</summary>
+    [JsonPropertyName("nodes")] public List<string> Nodes { get; init; } = [];
+    /// <summary>The tensors the NPU part hands over.</summary>
+    [JsonPropertyName("tensors")] public List<GraphSplitTensor> Tensors { get; init; } = [];
+    [JsonPropertyName("npuOps")] public int NpuOps { get; init; }
+    [JsonPropertyName("cpuOps")] public int CpuOps { get; init; }
+    [JsonPropertyName("npuMacs")] public long? NpuMacs { get; init; }
+    [JsonPropertyName("cpuMacs")] public long? CpuMacs { get; init; }
+    /// <summary>The rest on the board's CPU (one thread, ONNX Runtime), estimated in ms.</summary>
+    [JsonPropertyName("cpuMs")] public double? CpuMs { get; init; }
+    /// <summary>The NPU part's share of the model's multiply-accumulates, 0..1.</summary>
+    [JsonPropertyName("npuShare")] public double? NpuShare { get; init; }
+    /// <summary>Where the operators that cannot run sit inside the rest, 0 = at the split, 1 = at the output.</summary>
+    [JsonPropertyName("ticks")] public List<double> Ticks { get; init; } = [];
+    [JsonPropertyName("blocking")] public List<GraphBlocking> Blocking { get; init; } = [];
+}
+
+public sealed class GraphSplitTensor
+{
+    [JsonPropertyName("name")] public string Name { get; init; } = "";
+    [JsonPropertyName("shape")] public List<int?>? Shape { get; init; }
+    [JsonPropertyName("node")] public string Node { get; init; } = "";
+}
+
+/// <summary>Operators the NPU cannot run, by type: how many, and whether learned layers lie behind one of them.</summary>
+public sealed class GraphBlocking
+{
+    [JsonPropertyName("op")] public string Op { get; init; } = "";
+    [JsonPropertyName("count")] public int Count { get; init; }
+    /// <summary>Learned layers lie behind one of them: it sits in the middle of the model, not in its last calculations.</summary>
+    [JsonPropertyName("middle")] public bool Middle { get; init; }
 }
 
 public sealed class GraphBadOperator
@@ -210,6 +256,8 @@ public sealed class GraphProposal
     [JsonPropertyName("regMax")] public int? RegMax { get; init; }
     [JsonPropertyName("away")] public GraphAway? Away { get; init; }
     [JsonPropertyName("kept")] public int Kept { get; init; }
+    /// <summary>What the board's CPU needs for the part behind this cut (one thread, ONNX Runtime), estimated in ms.</summary>
+    [JsonPropertyName("cpuMs")] public double? CpuMs { get; init; }
 }
 
 public sealed class GraphDrawing
@@ -342,6 +390,13 @@ public sealed class ModelCutReport
     [JsonPropertyName("nodes")] public List<string> Nodes { get; init; } = [];
     [JsonPropertyName("removedNodes")] public int RemovedNodes { get; init; }
     [JsonPropertyName("keptNodes")] public int KeptNodes { get; init; }
+    /// <summary>The NPU part of a split model (cut with <c>--split</c>).</summary>
+    [JsonPropertyName("split")] public bool Split { get; init; }
+    /// <summary>The operators the model's outputs need behind the cut, and the board's CPU time for them (ONNX Runtime, ms).</summary>
+    [JsonPropertyName("cpuOps")] public int CpuOps { get; init; }
+    [JsonPropertyName("cpuMs")] public double? CpuMs { get; init; }
+    /// <summary>Operator types behind the cut that the app's board code generator does not turn into C (empty: it may).</summary>
+    [JsonPropertyName("boardCodeGaps")] public List<string> BoardCodeGaps { get; init; } = [];
     [JsonPropertyName("grid")] public string? Grid { get; init; }
     [JsonPropertyName("grids")] public List<List<int>> Grids { get; init; } = [];
     [JsonPropertyName("numClass")] public int? NumClass { get; init; }
@@ -377,3 +432,92 @@ public sealed class ZooExportReport
 /// <param name="Relu6">Hard-sigmoid as clip(x + 3, 0, 6) / 6.</param>
 /// <param name="WeightsTag">torchvision only: the weights entry (<c>IMAGENET1K_V1</c>).</param>
 public sealed record ZooExportRecipe(string Library, string Name, string Task, int Size, bool Plain, bool Relu6, string? WeightsTag = null);
+
+/// <summary>
+/// Output of <c>engine\helpers\ort_model.py</c>: the model file ONNX Runtime runs on the board (design §11, 2026-12-06),
+/// what it takes and gives, and what the PC computed with it for the check picture.
+/// </summary>
+public sealed class OrtModelReport
+{
+    [JsonPropertyName("ok")] public bool Ok { get; init; }
+    [JsonPropertyName("problems")] public List<string> Problems { get; init; } = [];
+    /// <summary>
+    /// Why no file was written, in one word: <c>scale</c>, <c>compiled-behind</c>, <c>not-handed-over</c>, <c>layout</c>,
+    /// <c>input</c>, <c>no-operator</c> or <c>other</c>. Null when it was written.
+    /// </summary>
+    [JsonPropertyName("reason")] public string? Reason { get; init; }
+    [JsonPropertyName("onnxOut")] public string? OnnxOut { get; init; }
+    [JsonPropertyName("bytes")] public long Bytes { get; init; }
+    [JsonPropertyName("name")] public string? Name { get; init; }
+    /// <summary>The picture the written model takes: uint8, <c>[1, height, width, 3]</c>, RGB.</summary>
+    [JsonPropertyName("input")] public OrtModelInput? Input { get; init; }
+    /// <summary>The outputs of the original model, which the written model gives under the same names.</summary>
+    [JsonPropertyName("outputs")] public List<OrtModelOutput> Outputs { get; init; } = [];
+    /// <summary>The NPU outputs the written model reads.</summary>
+    [JsonPropertyName("npuOutputs")] public List<OrtNpuOutput> NpuOutputs { get; init; } = [];
+    /// <summary>What ONNX Runtime's CPU provider computes behind the NPU.</summary>
+    [JsonPropertyName("cpu")] public OrtCpuPart? Cpu { get; init; }
+    /// <summary>The check picture as the bytes the written model takes; null when the project has no INT8 dump.</summary>
+    [JsonPropertyName("sample")] public OrtSampleFile? Sample { get; init; }
+    /// <summary>What the PC computed for the check picture; null without a dump or when <see cref="ExpectedProblem"/> says why.</summary>
+    [JsonPropertyName("expected")] public OrtExpected? Expected { get; init; }
+    [JsonPropertyName("expectedProblem")] public string? ExpectedProblem { get; init; }
+}
+
+public sealed class OrtModelInput
+{
+    [JsonPropertyName("name")] public string Name { get; init; } = "";
+    [JsonPropertyName("type")] public string Type { get; init; } = "";
+    [JsonPropertyName("shape")] public List<int> Shape { get; init; } = [];
+}
+
+public sealed class OrtModelOutput
+{
+    [JsonPropertyName("name")] public string Name { get; init; } = "";
+    /// <summary>Null when the model file does not fix it.</summary>
+    [JsonPropertyName("shape")] public List<int>? Shape { get; init; }
+    [JsonPropertyName("type")] public string Type { get; init; } = "";
+}
+
+public sealed class OrtNpuOutput
+{
+    [JsonPropertyName("npu")] public string Npu { get; init; } = "";
+    [JsonPropertyName("tensor")] public string Tensor { get; init; } = "";
+    [JsonPropertyName("operator")] public string Operator { get; init; } = "";
+    [JsonPropertyName("shape")] public List<int> Shape { get; init; } = [];
+    [JsonPropertyName("bytes")] public long Bytes { get; init; }
+}
+
+public sealed class OrtCpuPart
+{
+    /// <summary>Operators behind the NPU, constants not counted. 0 = the NPU computes everything.</summary>
+    [JsonPropertyName("ops")] public int Ops { get; init; }
+    [JsonPropertyName("opTypes")] public List<string> OpTypes { get; init; } = [];
+}
+
+public sealed class OrtSampleFile
+{
+    [JsonPropertyName("file")] public string File { get; init; } = "";
+    [JsonPropertyName("bytes")] public long Bytes { get; init; }
+}
+
+public sealed class OrtExpected
+{
+    [JsonPropertyName("file")] public string File { get; init; } = "";
+    [JsonPropertyName("bytes")] public long Bytes { get; init; }
+    /// <summary>The check picture (the name of its dump folder).</summary>
+    [JsonPropertyName("picture")] public string Picture { get; init; } = "";
+    [JsonPropertyName("outputs")] public List<OrtExpectedOutput> Outputs { get; init; } = [];
+}
+
+public sealed class OrtExpectedOutput
+{
+    [JsonPropertyName("index")] public int Index { get; init; }
+    [JsonPropertyName("name")] public string Name { get; init; } = "";
+    [JsonPropertyName("shape")] public List<int> Shape { get; init; } = [];
+    [JsonPropertyName("type")] public string Type { get; init; } = "";
+    [JsonPropertyName("min")] public double Min { get; init; }
+    [JsonPropertyName("max")] public double Max { get; init; }
+    [JsonPropertyName("argmax")] public long ArgMax { get; init; }
+    [JsonPropertyName("first")] public List<double> First { get; init; } = [];
+}

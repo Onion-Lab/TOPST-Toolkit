@@ -45,11 +45,18 @@ public sealed class HelperClient
     /// ONNX only: which operators the NPU cannot run (<paramref name="layersJson"/> = the incompatible layers of the
     /// compatibility table, or null), what is behind them, where the model can be cut, and the part worth drawing.
     /// </summary>
-    public Task<HelperResult<ModelGraphReport>> AnalyzeGraphAsync(string onnxPath, string? layersJson, int depth, ToolRunRequest request, CancellationToken ct = default)
+    /// <param name="badTypes">Operator types the converter's model reader stopped at: every operator of these types counts as one the NPU cannot run.</param>
+    public Task<HelperResult<ModelGraphReport>> AnalyzeGraphAsync(string onnxPath, string? layersJson, int depth, ToolRunRequest request, CancellationToken ct = default,
+        IReadOnlyList<string>? badTypes = null)
     {
         var args = new List<string> { "--model", Path.GetFullPath(onnxPath), "--depth", depth.ToString(System.Globalization.CultureInfo.InvariantCulture) };
         if (layersJson is not null)
             args.AddRange(["--layers", Path.GetFullPath(layersJson)]);
+        if (badTypes is { Count: > 0 })
+        {
+            args.Add("--bad-types");
+            args.AddRange(badTypes);
+        }
         return RunAsync<ModelGraphReport>("graph_model", "모델 그래프 분석", request, args, ct);
     }
 
@@ -57,9 +64,14 @@ public sealed class HelperClient
     /// Cuts an ONNX model at the named operators: <c>&lt;stem&gt;_extracted.onnx</c> in <paramref name="outputDir"/>
     /// (plus <c>&lt;stem&gt;.bin</c> when the cut is the head of an exported YOLOv8).
     /// </summary>
-    public Task<HelperResult<ModelCutReport>> CutModelAsync(string onnxPath, IReadOnlyList<string> nodes, string outputDir, string stem, ToolRunRequest request, CancellationToken ct = default)
+    /// <param name="split">The NPU part of a split model: the operators may lie behind one another, no output of the model stays.</param>
+    public Task<HelperResult<ModelCutReport>> CutModelAsync(string onnxPath, IReadOnlyList<string> nodes, string outputDir, string stem, ToolRunRequest request,
+        CancellationToken ct = default, bool split = false)
     {
-        var args = new List<string> { "--model", Path.GetFullPath(onnxPath), "--output-dir", Path.GetFullPath(outputDir), "--stem", stem, "--nodes" };
+        var args = new List<string> { "--model", Path.GetFullPath(onnxPath), "--output-dir", Path.GetFullPath(outputDir), "--stem", stem };
+        if (split)
+            args.Add("--split");
+        args.Add("--nodes");
         args.AddRange(nodes);
         return RunAsync<ModelCutReport>("cut_model", "모델 자르기", request, args, ct);
     }
@@ -95,6 +107,39 @@ public sealed class HelperClient
         args.Add("--nodes");
         args.AddRange(nodes);
         return RunAsync<TailEvaluation>("eval_tail", "잘라낸 구간 계산 (PC)", request, args, ct);
+    }
+
+    /// <summary>
+    /// Writes the model file ONNX Runtime runs on the board (design §11, 2026-12-06) to <paramref name="onnxOut"/>: the
+    /// compiled network of <paramref name="compilerOutputDir"/> inside one EPContext operator, then the operators of
+    /// <paramref name="modelPath"/> behind the NPU's outputs. <paramref name="stagedPath"/> is the file the toolkit
+    /// compiled (the same file unless the app cut it), <paramref name="layersJson"/> the answer of
+    /// <see cref="ReadEnlightAsync"/> for the quantized network. With <paramref name="dumpDir"/> (the INT8 dump of a
+    /// check picture) the picture is written as the bytes the model takes and the outputs the PC computes for it.
+    /// <paramref name="ssdVariance"/>: the two variances of a network converted with the toolkit's SSD post-processing;
+    /// the converter multiplied them into the output that holds the boxes, and the written model takes them out again.
+    /// </summary>
+    public Task<HelperResult<OrtModelReport>> WriteOrtModelAsync(string modelPath, string stagedPath, string compilerOutputDir, string layersJson,
+        string onnxOut, string name, string producer, string sdk, string? dumpDir, string sampleOut, string expectedOut,
+        ToolRunRequest request, CancellationToken ct = default, IReadOnlyList<double>? ssdVariance = null)
+    {
+        var args = new List<string>
+        {
+            "--model", Path.GetFullPath(modelPath), "--staged", Path.GetFullPath(stagedPath), "--code-dir", Path.GetFullPath(compilerOutputDir),
+            "--layers-json", Path.GetFullPath(layersJson), "--onnx-out", Path.GetFullPath(onnxOut), "--name", name,
+            "--producer", producer, "--sdk", sdk,
+        };
+        if (ssdVariance is { Count: 2 })
+        {
+            args.AddRange(["--ssd-variance", ssdVariance[0].ToString("R", System.Globalization.CultureInfo.InvariantCulture),
+                ssdVariance[1].ToString("R", System.Globalization.CultureInfo.InvariantCulture)]);
+        }
+        if (dumpDir is not null && File.Exists(Path.Combine(dumpDir, "input.ia.bin")))
+        {
+            args.AddRange(["--sample-in", Path.Combine(Path.GetFullPath(dumpDir), "input.ia.bin"), "--sample-out", Path.GetFullPath(sampleOut),
+                "--dump", Path.GetFullPath(dumpDir), "--expect-out", Path.GetFullPath(expectedOut)]);
+        }
+        return RunAsync<OrtModelReport>("ort_model", "ONNX Runtime용 모델 쓰기", request, args, ct);
     }
 
     /// <summary>

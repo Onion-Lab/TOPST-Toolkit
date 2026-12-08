@@ -83,7 +83,17 @@
                                         </StackPanel>
                                         <TextBlock Grid.Column="1" Text="{Binding Kind}" Style="{StaticResource Text.Body}" FontSize="13" VerticalAlignment="Center"/>
                                         <c:Chip Grid.Column="2" Text="{Binding StatusText}" Kind="{Binding StatusKind}" HorizontalAlignment="Left"/>
-                                        <TextBlock Grid.Column="3" Text="{Binding PerfText}" Style="{StaticResource Text.Body}" FontSize="13" TextAlignment="Right" VerticalAlignment="Center"/>
+                                        <TextBlock Grid.Column="3" Text="{Binding PerfText}" ToolTip="{Binding PerfTip}" FontSize="13" TextAlignment="Right" VerticalAlignment="Center">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock" BasedOn="{StaticResource Text.Body}">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding PerfMuted}" Value="True">
+                                                            <Setter Property="Foreground" Value="{StaticResource Brush.Text.Muted}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
                                         <TextBlock Grid.Column="4" Text="{Binding UpdatedText}" Style="{StaticResource Text.Secondary}" FontSize="13" TextAlignment="Right" VerticalAlignment="Center"/>
                                         <Button Grid.Column="5" Style="{StaticResource Button.Quiet.Small}" Width="28" Padding="0" HorizontalAlignment="Right" VerticalAlignment="Center" ToolTip="프로젝트 삭제"
                                                 Command="{Binding DataContext.DeleteCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" CommandParameter="{Binding}">

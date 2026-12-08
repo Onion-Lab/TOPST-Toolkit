@@ -13,7 +13,6 @@ and the first picture's also under "outputs". Without --layers-json / --layers t
 the names of the dump files. The dequantization is the board's: (byte + zero point) / scale with the scale of
 network.h. Uses onnx from <runtime>/extras/onnx and never imports enlight.
 """
-import glob
 import os
 
 from _common import parser, run
@@ -35,12 +34,12 @@ def main(args):
         for dump, out_dir in zip(args.dump, args.out_dir):
             values = {}
             for (name, shape, cut), tensor in pairs:
-                found = glob.glob(os.path.join(dump, tensor.name + "___*.oa.bin")) + glob.glob(os.path.join(dump, tensor.name + ".oa.bin"))
-                if len(found) != 1:
+                found = tg.dump_file(dump, tensor)
+                if found is None:
                     raise tg.TailError("the dump %s has no file for the NPU output %s" % (os.path.basename(dump), tensor.name))
-                raw = open(found[0], "rb").read()
+                raw = open(found, "rb").read()
                 if len(raw) != tensor.size:
-                    raise tg.TailError("%s holds %d bytes, network.h says %d" % (os.path.basename(found[0]), len(raw), tensor.size))
+                    raise tg.TailError("%s holds %d bytes, network.h says %d" % (os.path.basename(found), len(raw), tensor.size))
                 values[name] = tg.dequantized(tensor, raw)[tg.npu_offsets(shape, tensor)]
             outputs = tg.evaluate(tail, values)
             os.makedirs(out_dir, exist_ok=True)

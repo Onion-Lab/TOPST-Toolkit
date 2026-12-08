@@ -329,6 +329,108 @@
         </Setter>
     </Style>
 
+    <!-- ===== choice card of which several can be picked (CheckBox): a check box, a title and its lines.
+         7 내보내기 "보드에서 쓰는 방법" ===== -->
+    <Style x:Key="Choice.Check" TargetType="CheckBox">
+        <Setter Property="Foreground" Value="{StaticResource Brush.Text.Secondary}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Padding" Value="14,12"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource Focus.Ring}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="CheckBox">
+                    <Grid>
+                        <Border x:Name="b" Background="White" BorderBrush="{StaticResource Brush.Border.Default}" BorderThickness="1" CornerRadius="12" SnapsToDevicePixels="True"/>
+                        <Grid Margin="{TemplateBinding Padding}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid Width="18" Height="18" VerticalAlignment="Top" Margin="0,1,10,0">
+                                <Border x:Name="box" Background="White" BorderBrush="{StaticResource Brush.Border.Control}" BorderThickness="1.5" CornerRadius="5"/>
+                                <c:Icon x:Name="mark" Glyph="Accept" FontSize="11" Foreground="White" Visibility="Collapsed"/>
+                            </Grid>
+                            <ContentPresenter Grid.Column="1"/>
+                        </Grid>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="b" Property="BorderBrush" Value="{StaticResource Brush.Border.Control}"/>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="b" Property="BorderBrush" Value="{StaticResource Brush.Brand.Primary}"/>
+                            <Setter TargetName="b" Property="Background" Value="#FAFBFE"/>
+                            <Setter TargetName="box" Property="Background" Value="{StaticResource Brush.Brand.Primary}"/>
+                            <Setter TargetName="box" Property="BorderBrush" Value="{StaticResource Brush.Brand.Primary}"/>
+                            <Setter TargetName="mark" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- ===== choice card of which one is picked, with a round mark (RadioButton): 1 모델 "실행 방법"
+         (docs/mockups/mockup-run-way.html). Tag="offer": the app proposes this one and nothing is picked yet (dashed
+         border). Disabled: a way the model cannot take (grey; the content dims its own words) ===== -->
+    <Style x:Key="Choice.Radio" TargetType="RadioButton">
+        <Setter Property="Foreground" Value="{StaticResource Brush.Text.Secondary}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Padding" Value="14,11"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource Focus.Ring}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <Grid>
+                        <Border x:Name="ring" Margin="-3" CornerRadius="15" BorderThickness="3" BorderBrush="#1A3B5998" Visibility="Collapsed"/>
+                        <Border x:Name="b" Background="White" BorderBrush="{StaticResource Brush.Border.Default}" BorderThickness="1" CornerRadius="12" SnapsToDevicePixels="True"/>
+                        <Rectangle x:Name="dash" RadiusX="12" RadiusY="12" Stroke="{StaticResource Brush.Brand.Primary}" StrokeThickness="1.2" StrokeDashArray="4 3"
+                                   Visibility="Collapsed" SnapsToDevicePixels="True"/>
+                        <Grid Margin="{TemplateBinding Padding}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid Width="18" Height="18" VerticalAlignment="Top" Margin="0,1,10,0">
+                                <Ellipse x:Name="circle" Fill="White" Stroke="#B8BDC6" StrokeThickness="1.6"/>
+                                <Ellipse x:Name="dot" Width="9" Height="9" Fill="{StaticResource Brush.Brand.Primary}" Visibility="Collapsed"/>
+                            </Grid>
+                            <ContentPresenter Grid.Column="1"/>
+                        </Grid>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="b" Property="BorderBrush" Value="{StaticResource Brush.Border.Control}"/>
+                        </Trigger>
+                        <Trigger Property="Tag" Value="offer">
+                            <Setter TargetName="b" Property="BorderBrush" Value="Transparent"/>
+                            <Setter TargetName="b" Property="Background" Value="#FAFBFE"/>
+                            <Setter TargetName="dash" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="b" Property="BorderBrush" Value="{StaticResource Brush.Brand.Primary}"/>
+                            <Setter TargetName="b" Property="Background" Value="#FAFBFE"/>
+                            <Setter TargetName="ring" Property="Visibility" Value="Visible"/>
+                            <Setter TargetName="dash" Property="Visibility" Value="Collapsed"/>
+                            <Setter TargetName="circle" Property="Stroke" Value="{StaticResource Brush.Brand.Primary}"/>
+                            <Setter TargetName="dot" Property="Visibility" Value="Visible"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Cursor" Value="Arrow"/>
+                            <Setter TargetName="b" Property="Background" Value="{StaticResource Brush.Surface.Rail}"/>
+                            <Setter TargetName="b" Property="BorderBrush" Value="{StaticResource Brush.Border.Default}"/>
+                            <Setter TargetName="circle" Property="Fill" Value="#ECEEF1"/>
+                            <Setter TargetName="circle" Property="Stroke" Value="#D5D9E0"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
     <!-- ===== segmented control: RadioButtons in <Border Style="Seg.Frame"><StackPanel Orientation="Horizontal">.
          Tag="first" / "last" rounds the outer corners of the end items. ===== -->
     <Style x:Key="Seg.Frame" TargetType="Border">

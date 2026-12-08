@@ -20,6 +20,8 @@ public enum BuildStage
     Compile,
     BoardLibrary,
     Simulate,
+    /// <summary>The model file ONNX Runtime runs on the board: only when the project runs that way (design §11, 2026-12-08).</summary>
+    OrtModel,
     Perf,
 }
 
@@ -129,6 +131,9 @@ public sealed class ProjectBuilder(EngineSession engine, ProjectStore store)
     /// <summary>The record of the PC computing the part behind the cut for the check pictures (<see cref="TailFiles"/>).</summary>
     public const string TailEvalStep = "tailEval";
 
+    /// <summary>The record of the ONNX Runtime form written by the build (<see cref="OrtFiles"/>).</summary>
+    public const string OrtStep = "ort";
+
     /// <summary>The part of a model behind its cut, to become board code: the original ONNX file and the operators cut at.</summary>
     public sealed record TailPlan(string Model, IReadOnlyList<string> Nodes);
 
@@ -142,7 +147,20 @@ public sealed class ProjectBuilder(EngineSession engine, ProjectStore store)
     {
         if (!project.Options.Board.FastPostProcess || project.Task != "unknown")
             return null;
-        if (project.Model is not { Format: "onnx", Original: { } original, Cut: { Nodes.Count: > 0 } cut })
+        if (project.Model is not { Format: "onnx", Original: { } original, Cut: { Nodes.Count: > 0, Split: false } cut })
+            return null;
+        var path = store.ToAbsolute(project, original);
+        return File.Exists(path) ? new TailPlan(path, [.. cut.Nodes]) : null;
+    }
+
+    /// <summary>
+    /// The rest of a split model behind its NPU part (design §11, 2026-12-08). It never becomes board code (ONNX Runtime runs
+    /// it on the board), but the PC computes it for the check pictures like a tail, so that the result screen shows the
+    /// model's own outputs. Null for every other model.
+    /// </summary>
+    public static TailPlan? SplitPlanOf(ProjectStore store, ProjectFile project)
+    {
+        if (project.Model is not { Format: "onnx", Original: { } original, Cut: { Nodes.Count: > 0, Split: true } cut })
             return null;
         var path = store.ToAbsolute(project, original);
         return File.Exists(path) ? new TailPlan(path, [.. cut.Nodes]) : null;
@@ -171,6 +189,15 @@ public sealed class ProjectBuilder(EngineSession engine, ProjectStore store)
 
         if (project.Model is null || string.IsNullOrEmpty(project.Task))
             return new BuildOutcome { Error = new ToolError(ToolErrorCode.InvalidOptions, "모델과 작업 종류를 먼저 정해 주세요", "1 모델, 2 설정 단계를 확인해 주세요.", SuggestedAction.GoToConvert), FailedStage = BuildStage.Convert };
+        // a split model whose NPU part is not cut yet: the toolkit would get the whole model, which it cannot read (design
+        // §11, 2026-12-08). Nothing runs; the model step cuts the part on [ONNX Runtime으로 진행].
+        if (RunWays.NeedsSplitCut(project.Model))
+            return new BuildOutcome
+            {
+                Error = new ToolError(ToolErrorCode.InvalidOptions, "NPU가 맡을 앞부분을 아직 떼어 내지 않았어요",
+                    "1 모델에서 [ONNX Runtime으로 진행]을 누르면 앞부분을 떼어 내요. 그다음 다시 빌드해 주세요.", SuggestedAction.None),
+                FailedStage = BuildStage.Compatibility,
+            };
 
         // ---------- inputs
         var modelPath = store.ToAbsolute(project, project.Model.Staged);
@@ -222,6 +249,7 @@ public sealed class ProjectBuilder(EngineSession engine, ProjectStore store)
         // key is made right before that stage. With the toolkit's own code it is the key older projects have. Generated
         // code for the part behind the cut depends on the original model, the cut and the generator itself.
         var tail = TailPlanOf(store, project);
+        var split = SplitPlanOf(store, project);
         string BoardKey() =>
             tail is not null
                 ? Key("netso", compileKey, "tail", project.Model.Sha256, string.Join("|", tail.Nodes), TailCode.GeneratorHash(engine.Layout))
@@ -407,10 +435,10 @@ public sealed class ProjectBuilder(EngineSession engine, ProjectStore store)
             () => NetworkBuffers.ParseFile(Path.Combine(codeDir, "network_buf.txt")) is { } b ? $"보드 메모리 {b.Total / 1048576.0:0.0} MB" : "완료",
             Path.Combine(codeDir, "npu_cmd.bin"), Path.Combine(codeDir, "network.h")).ConfigureAwait(false);
 
-        // ---------- board library (optional component)
+        // ---------- board library (optional component); a split model runs only with ONNX Runtime and gets none
         var netSo = paths.NetSo;
         var boardBuilt = false;
-        if (failure is null)
+        if (failure is null && split is null)
         {
             if (engine.Layout.FindCrossGcc() is null)
             {
@@ -491,14 +519,18 @@ public sealed class ProjectBuilder(EngineSession engine, ProjectStore store)
         // ---------- the part behind the cut on the PC (design §5.8, stage 나): what the generated board code computes for
         // the check pictures, from the same NPU outputs. The result screen shows it and the package's board check compares
         // with it. It never fails the build: the library and the simulation are complete without it.
-        if (failure is null && tail is not null && BoardPostProcessOf(project) == TailCode.Kind && Directory.Exists(paths.Int8DumpDir))
+        // The rest of a split model is computed the same way: it is what ONNX Runtime computes on the board.
+        var pcTail = split ?? (tail is not null && BoardPostProcessOf(project) == TailCode.Kind ? tail : null);
+        if (failure is null && pcTail is not null && Directory.Exists(paths.Int8DumpDir))
         {
-            var evalKey = Key("tail-eval", project.Steps["netso"].Key, simulateKey);
+            var evalKey = split is not null
+                ? Key("tail-eval", "split", project.Model.Sha256, string.Join("|", split.Nodes), TailCode.GeneratorHash(engine.Layout), simulateKey)
+                : Key("tail-eval", project.Steps["netso"].Key, simulateKey);
             var evalAnswer = Path.Combine(folders.TailDir, TailFiles.Evaluation);
             var dumps = Directory.EnumerateDirectories(paths.Int8DumpDir).OrderBy(d => d, StringComparer.OrdinalIgnoreCase).ToList();
             if (dumps.Count > 0 && !Fresh(TailEvalStep, evalKey, evalAnswer))
             {
-                var evaluated = await steps.EvaluateTailAsync(tail.Model, tail.Nodes, codeDir, dumps, folders.TailDir, ct).ConfigureAwait(false);
+                var evaluated = await steps.EvaluateTailAsync(pcTail.Model, pcTail.Nodes, codeDir, dumps, folders.TailDir, ct).ConfigureAwait(false);
                 if (!evaluated.Run.Cancelled)
                 {
                     var ok = evaluated.Value is { Ok: true } && File.Exists(evalAnswer);
@@ -512,14 +544,63 @@ public sealed class ProjectBuilder(EngineSession engine, ProjectStore store)
             }
         }
 
-        // ---------- estimated inference time on the board: the simulator with the board's clocks, corrected for the board
+        // ---------- the ONNX Runtime form (design §11, 2026-12-08): a project that runs that way gets the model file with the
+        // build, so a problem shows here and not first in 7 내보내기. Export and the board page write it again.
+        if (failure is null && RunWays.Of(project.Model) == RunWays.Ort)
+        {
+            var ortKey = Key("ort", compileKey, simulateKey, project.Model.Sha256,
+                project.Model.Original is { } ortOriginal ? HashOf(store.ToAbsolute(project, ortOriginal)) : "",
+                HashOf(engine.Layout.HelperScript("ort_model.py")), HashOf(engine.Layout.HelperScript("tail_graph.py")),
+                Nums(SsdVarianceOf(project)?.ToArray()));
+            var ortModel = Path.Combine(folders.OrtDir, OrtFiles.ModelName(stem));
+            if (Fresh(OrtStep, ortKey, ortModel))
+            {
+                reused++;
+                Tell(BuildStage.OrtModel, BuildStageState.Reused, OrtText(ortModel));
+            }
+            else
+            {
+                executed++;
+                Tell(BuildStage.OrtModel, BuildStageState.Running, "NPU 부분과 나머지를 한 파일로 만드는 중");
+                var started = DateTimeOffset.Now;
+                var written = await WriteOrtCoreAsync(project, paths, ct).ConfigureAwait(false);
+                var elapsed = DateTimeOffset.Now - started;
+                if (written.Success)
+                {
+                    project.Steps[OrtStep] = new StepRecord
+                    {
+                        Key = ortKey, Status = "done", ElapsedSec = Math.Round(elapsed.TotalSeconds, 1), FinishedAt = DateTimeOffset.Now,
+                        Outputs = [store.ToRelative(project, written.Model!)],
+                    };
+                    Tell(BuildStage.OrtModel, BuildStageState.Done, OrtText(written.Model!), 1, elapsed);
+                }
+                else
+                {
+                    failure = written.Cancelled
+                        ? new ToolError(ToolErrorCode.Cancelled, "취소했어요", "", SuggestedAction.None)
+                        : new ToolError(ToolErrorCode.Unexpected, "ONNX Runtime용 모델을 만들지 못했어요", written.Problem ?? OrtFiles.ProblemText(null), SuggestedAction.None);
+                    failedStage = BuildStage.OrtModel;
+                    project.Steps[OrtStep] = new StepRecord
+                    {
+                        Key = ortKey, Status = written.Cancelled ? "cancelled" : "failed", ElapsedSec = Math.Round(elapsed.TotalSeconds, 1),
+                        FinishedAt = DateTimeOffset.Now, ErrorCode = failure.Code.ToString(), ErrorTitle = failure.Title,
+                    };
+                    Tell(BuildStage.OrtModel, BuildStageState.Failed, failure.Title, elapsed: elapsed, error: failure);
+                }
+            }
+        }
+
+        // ---------- estimated inference time on the board: the simulator with the board's clocks, corrected for the board.
+        // A project that runs with ONNX Runtime gets it too (6 성능's memory and work, and the time for when the project
+        // goes back to 기본), but its card says no time (RunWayTimes.NoEstimate)
         PerfResult? perf = null;
         BoardTimeEstimate? boardTime = null;
         var boardTimeJson = paths.BoardTimeJson;
-        var perfStep = await Stage(BuildStage.Perf, "perf", perfKey, "보드에서의 추론 시간 계산",
+        var noTime = RunWayTimes.NotEstimated(project);
+        var perfStep = await Stage(BuildStage.Perf, "perf", perfKey, noTime ? RunWayTimes.PerfStageRunning : "보드에서의 추론 시간 계산",
             on => steps.PerfOnBoardAsync(PerfOptionsFor(paths, npuConfig, boardTimeConfig), boardTimeConfig, modelPath, boardTimeJson, onEvent: on, ct: ct),
-            r => MsText(r.BoardTime?.EstimateMs ?? r.Perf?.InferenceTimeMs),
-            () => MsText(BoardTimeEstimate.ParseFile(boardTimeJson)?.EstimateMs ?? PerfResult.ParseFile(perfJson)?.InferenceTimeMs),
+            r => noTime ? RunWayTimes.PerfStageDone : MsText(r.BoardTime?.EstimateMs ?? r.Perf?.InferenceTimeMs),
+            () => noTime ? RunWayTimes.PerfStageDone : MsText(BoardTimeEstimate.ParseFile(boardTimeJson)?.EstimateMs ?? PerfResult.ParseFile(perfJson)?.InferenceTimeMs),
             boardTimeConfig is null ? [perfJson] : [perfJson, boardTimeJson]).ConfigureAwait(false);
         if (failure is null)
         {
@@ -535,6 +616,12 @@ public sealed class ProjectBuilder(EngineSession engine, ProjectStore store)
 
     private static string MsText(double? ms) => ms is { } v ? $"{v.ToString("0.0", CultureInfo.InvariantCulture)} ms" : "완료";
 
+    /// <summary>"yolo26n_npu.onnx · 6.1 MB" for the stage card of the ONNX Runtime form.</summary>
+    public static string OrtText(string model) =>
+        File.Exists(model)
+            ? $"{Path.GetFileName(model)} · {(new FileInfo(model).Length / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture)} MB"
+            : Path.GetFileName(model);
+
     /// <summary>The perf stage's key: the compiled network, the clocks and the board correction (its version and coefficients).</summary>
     private static string PerfKey(string compileKey, string preset, string npuConfig, string? boardTimeConfig) =>
         Key("perf", compileKey, preset, PerfClocks.HashOf(npuConfig), BoardTime.KeyOf(boardTimeConfig));
@@ -544,6 +631,57 @@ public sealed class ProjectBuilder(EngineSession engine, ProjectStore store)
         NpuCmdHeader = Path.Combine(paths.CodeDir, "npu_cmd.h"), NpuConfig = npuConfig, Output = paths.PerfJson,
         Timeline = boardTimeConfig is null ? null : paths.TimelineCsv,
     };
+
+    /// <summary>The INT8 dump of the first check picture that has the NPU input (<c>input.ia.bin</c>), or null.</summary>
+    public static string? FirstDumpOf(BuildPaths paths) =>
+        Directory.Exists(paths.Int8DumpDir)
+            ? Directory.EnumerateDirectories(paths.Int8DumpDir).OrderBy(d => d, StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault(d => File.Exists(Path.Combine(d, "input.ia.bin")))
+            : null;
+
+    /// <summary>
+    /// Writes the project's ONNX Runtime form into <c>out\ort</c> (design §11 "ONNX Runtime으로 쓰기", <see cref="OrtFiles"/>):
+    /// the model file ONNX Runtime runs on the board, the first check picture as the bytes it takes and what the PC
+    /// computes for that picture. Needs a built project; takes a few seconds.
+    /// </summary>
+    public async Task<OrtModelResult> WriteOrtModelAsync(ProjectFile project, CancellationToken ct = default)
+    {
+        if (BuildPaths.For(store, project) is not { } paths || project.Model is null || !project.Headline.IsBuilt
+            || !File.Exists(paths.Int8Network) || CompilerOutputs.FindMissing(paths.CodeDir).Count > 0)
+            return new OrtModelResult(null, null, null, OrtFiles.ProblemText("not-built"));
+        return await WriteOrtCoreAsync(project, paths, ct).ConfigureAwait(false);
+    }
+
+    /// <summary><see cref="WriteOrtModelAsync"/> once the compiled network is known to be there: the build calls it before it is done.</summary>
+    private async Task<OrtModelResult> WriteOrtCoreAsync(ProjectFile project, BuildPaths paths, CancellationToken ct)
+    {
+        if (project.Model!.Format != "onnx")
+            return new OrtModelResult(null, null, null, OrtFiles.ProblemText("format"));
+        var staged = store.ToAbsolute(project, project.Model.Staged);
+        var model = project.Model.Original is { Length: > 0 } original ? store.ToAbsolute(project, original) : staged;
+        if (!File.Exists(model) || !File.Exists(staged))
+            return new OrtModelResult(null, null, null, OrtFiles.ProblemText("not-built"));
+        var folders = store.FoldersOf(project);
+        return await engine.For(folders).WriteOrtModelAsync(model, staged, paths.Int8Network, paths.CodeDir, folders.OrtDir, paths.Stem,
+            FirstDumpOf(paths), project.Versions.App, project.Versions.Sdk, ct, SsdVarianceOf(project)).ConfigureAwait(false);
+    }
+
+    /// <summary>The variances the converter uses when none are given (its <c>--variance</c> default).</summary>
+    public static readonly IReadOnlyList<double> DefaultSsdVariance = [0.125, 0.125];
+
+    /// <summary>
+    /// The two variances of a project that is converted with the toolkit's SSD post-processing (an <c>.anchor</c> file and
+    /// no YOLO version), null for every other project. The converter multiplies them into the network's box output, so
+    /// whatever reads the NPU's outputs without the toolkit's post-processing has to know them (found 2026-12-07 with
+    /// mb2-ssd-lite: the model's own box arithmetic applied them a second time).
+    /// </summary>
+    public static IReadOnlyList<double>? SsdVarianceOf(ProjectFile project)
+    {
+        var c = project.Options.Convert;
+        if (project.Task != "obj" || string.IsNullOrEmpty(c.PostProcess) || !string.IsNullOrEmpty(c.YoloVersion))
+            return null;
+        return c.Variance is { Length: 2 } given ? given : DefaultSsdVariance;
+    }
 
     /// <summary>
     /// The estimate of a built project again when the way it is computed changed since the build (a project built before

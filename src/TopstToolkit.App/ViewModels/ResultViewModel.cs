@@ -57,6 +57,12 @@ public partial class ResultViewModel : ObservableObject, IPageViewModel
     private IReadOnlyList<DetectionMatch> _matches = [];
     private readonly Dictionary<int, Color> _classColors = new();
 
+    /// <summary>
+    /// The project runs with ONNX Runtime and its model gives boxes by itself (<see cref="ModelBoxes"/>): the boxes are read
+    /// from what the PC computed behind the NPU, the way the board's program reads them (the user's request of 2026-12-09).
+    /// </summary>
+    private ModelBoxes? _modelBoxes;
+
     public ResultViewModel(AppServices services, ShellViewModel shell, ProjectFile project)
     {
         _services = services;
@@ -85,6 +91,9 @@ public partial class ResultViewModel : ObservableObject, IPageViewModel
     [ObservableProperty] private bool _isClassification;
     [ObservableProperty] private bool _isTensor;
     [ObservableProperty] private bool _hasFp32;
+    // the boxes on screen are the toolkit's (it drew a picture of them too); not those the app read from a model run with
+    // ONNX Runtime, whose toolkit result is the NPU part's alone
+    [ObservableProperty] private bool _hasToolkitPicture = true;
 
     // which network is on screen
     [ObservableProperty] private bool _isInt8 = true;
@@ -104,10 +113,33 @@ public partial class ResultViewModel : ObservableObject, IPageViewModel
     [ObservableProperty] private string _calloutText = "";
     [ObservableProperty] private bool _isCalloutWarning;
 
+    // the heads of the table of found objects: the board network's score and the change against the original, or for
+    // the boxes of a model run with ONNX Runtime its score alone
+    [ObservableProperty] private string _scoreHead = "INT8";
+    [ObservableProperty] private string _deltaHead = "원본 대비";
+
     // the headline number
-    [ObservableProperty] private bool _hasTime;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowTimeCard))]
+    private bool _hasTime;
+
+    /// <summary>
+    /// The project runs with ONNX Runtime: the card says the time cannot be estimated instead of a number (the user's
+    /// decision of 2026-12-08, <see cref="RunWayTimes.NoEstimate"/>).
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowTimeCard))]
+    private bool _noTime;
+
+    public bool ShowTimeCard => HasTime || NoTime;
+
     [ObservableProperty] private string _timeText = "";
     [ObservableProperty] private string _fpsText = "";
+
+    /// <summary>Under the number: how the estimate was made, as 6 성능 says it.</summary>
+    [ObservableProperty] private string _timeNote = "";
+
+    [ObservableProperty] private string _timeTitle = "보드에서의 추정 추론 시간";
 
     public void OnShown() => Ready = ReloadAsync();
 
@@ -116,20 +148,32 @@ public partial class ResultViewModel : ObservableObject, IPageViewModel
         var keep = Selected?.Name;
         IsStale = _project.Headline is { IsBuilt: true, NeedsRebuild: true };
         var paths = BuildPaths.For(_services.Projects, _project);
-        HasTime = _project.Headline.InferenceTimeMs is not null;
-        if (_project.Headline.InferenceTimeMs is { } ms)
+        NoTime = _project.Headline.IsBuilt && RunWayTimes.NotEstimated(_project);
+        HasTime = !NoTime && _project.Headline.InferenceTimeMs is not null;
+        if (HasTime && _project.Headline.InferenceTimeMs is { } ms)
         {
             TimeText = ms.ToString("0.0", CultureInfo.InvariantCulture);
             FpsText = $"약 {1000 / ms:0} FPS";
+            TimeNote = paths is not null && PerfResult.ParseFile(paths.PerfJson) is { } perf
+                ? PerfViewModel.BasisOf(_project, perf, TopstToolkit.Engine.Helpers.BoardTimeEstimate.ParseFile(paths.BoardTimeJson)) switch
+                {
+                    EstimateBasis.BoardCorrected => "보드에서 잰 값으로 맞춘 추정",
+                    EstimateBasis.BoardClocks => "보드의 클럭으로 계산한 추정",
+                    _ => "예제 클럭 기준 — 보드 기준 아님",
+                }
+                : "";
         }
+        TimeTitle = NoTime ? "보드에서의 실행 시간" : "보드에서의 추정 추론 시간";
 
         List<ResultImage> images = [];
+        _modelBoxes = null;
         if (paths is not null && _project.Headline.IsBuilt)
         {
             var testFiles = _services.Data.TestImages(_project);
             images = await Task.Run(() =>
             {
                 _displayNames = LabelImporter.DisplayNames(_services.Projects, _project);
+                _modelBoxes = RunWays.Of(_project.Model) == RunWays.Ort ? ModelBoxes.Of(_services.Projects, _project) : null;
                 var int8 = ProjectBuilder.LoadResults(paths.Int8ResultDir).ToDictionary(r => System.IO.Path.GetFileName(r.ResultDir), StringComparer.OrdinalIgnoreCase);
                 var fp32 = ProjectBuilder.LoadResults(paths.Fp32ResultDir).ToDictionary(r => System.IO.Path.GetFileName(r.ResultDir), StringComparer.OrdinalIgnoreCase);
                 return testFiles.Select(file =>
@@ -185,12 +229,19 @@ public partial class ResultViewModel : ObservableObject, IPageViewModel
 
         var int8 = image.Int8?.Parsed;
         var fp32 = image.Fp32?.Parsed;
-        HasFp32 = fp32 is not null && fp32.Kind == int8?.Kind;
+        // a model of kind 기타 that gives boxes by itself, run with ONNX Runtime: its boxes in what the PC computed behind
+        // the NPU. Only one side: the original model (FP32) was not run behind the NPU.
+        var found = _modelBoxes is { } boxes && Picture is { } shown && image.Int8 is { } ran
+            ? await Task.Run(() => OrtDetections(boxes, ran, shown.PixelWidth, shown.PixelHeight))
+            : null;
+        HasFp32 = found is null && fp32 is not null && fp32.Kind == int8?.Kind;
+        HasToolkitPicture = found is null;
         if (!HasFp32 && (IsFp32 || IsBoth))
             IsInt8 = true;
-        IsDetection = int8?.Kind == SimResultKind.Detection;
-        IsClassification = int8?.Kind == SimResultKind.Classification;
-        IsTensor = int8?.Kind is SimResultKind.Tensor or SimResultKind.Unrecognized or null;
+        IsDetection = found is not null || int8?.Kind == SimResultKind.Detection;
+        IsClassification = found is null && int8?.Kind == SimResultKind.Classification;
+        IsTensor = found is null && int8?.Kind is SimResultKind.Tensor or SimResultKind.Unrecognized or null;
+        (ScoreHead, DeltaHead) = found is null ? ("INT8", "원본 대비") : ("점수", "");
 
         Classes.Clear();
         Rows.Clear();
@@ -201,7 +252,8 @@ public partial class ResultViewModel : ObservableObject, IPageViewModel
 
         if (IsDetection)
         {
-            _matches = ResultComparer.Match(int8!.Detections, HasFp32 ? fp32!.Detections : []);
+            var detections = found ?? int8!.Detections;
+            _matches = ResultComparer.Match(detections, HasFp32 ? fp32!.Detections : []);
             foreach (var d in _matches.Select(m => m.Any))
             {
                 if (_classColors.ContainsKey(d.ClassNumber))
@@ -215,8 +267,17 @@ public partial class ResultViewModel : ObservableObject, IPageViewModel
             // highest board score first; objects the board network lost come last
             foreach (var m in _matches.OrderByDescending(m => m.Int8?.ScorePercent ?? -1))
                 Rows.Add(ToRow(m));
-            Caption = $"{image.Name}{size} · {int8.Detections.Count}개 검출";
-            UpdateDetectionCallout();
+            Caption = $"{image.Name}{size} · {detections.Count}개 검출";
+            if (found is null)
+                UpdateDetectionCallout();
+            else
+            {
+                IsCalloutWarning = false;
+                var limit = $"점수 {_project.Options.Compile.ThConf * 100:0}% 이상";
+                CalloutText = found.Count == 0
+                    ? $"이 사진에서는 {limit}인 물체를 찾지 못했어요. 보드에서 ONNX Runtime이 낼 결과를 PC에서 같은 계산으로 미리 본 거예요."
+                    : $"보드에서 ONNX Runtime이 낼 결과를 PC에서 같은 계산으로 미리 본 거예요. {limit}인 물체만 그려요.";
+            }
         }
         else if (IsClassification)
         {
@@ -233,12 +294,14 @@ public partial class ResultViewModel : ObservableObject, IPageViewModel
         }
         else
         {
-            // a model the app cut whose part behind the cut became board code (design §5.8, stage 나): the PC computed the
-            // same part from these NPU outputs, so the model's own outputs are shown next to the NPU's
-            var tail = image.Int8 is { } run && ProjectBuilder.BoardPostProcessOf(_project) == TopstToolkit.Engine.Board.TailCode.Kind
+            // a model the app cut whose part behind the cut became board code (design §5.8, stage 나), or the rest of a split
+            // model that ONNX Runtime computes on the board (design §11): the PC computed the same part from these NPU
+            // outputs, so the model's own outputs are shown next to the NPU's
+            var split = _project.Model is { } model && RunWays.IsSplit(model);
+            var tail = image.Int8 is { } run && (split || ProjectBuilder.BoardPostProcessOf(_project) == TopstToolkit.Engine.Board.TailCode.Kind)
                 ? TailFiles.RunFor(_services.Projects.FoldersOf(_project).TailDir, System.IO.Path.GetFileName(System.IO.Path.TrimEndingDirectorySeparator(run.ResultDir)))
                 : null;
-            Facts.Add(new FactRow(tail is null ? "출력 모양" : "NPU 출력 모양", int8?.TensorShape ?? "알 수 없음", Mono: true));
+            Facts.Add(new FactRow(tail is null ? "출력 모양" : "NPU 출력 모양", ShapeText(int8?.TensorShape) ?? "알 수 없음", Mono: true));
             foreach (var output in tail?.Outputs ?? [])
             {
                 Facts.Add(new FactRow("모델 출력 " + output.Name, output.ShapeText, Mono: true));
@@ -246,14 +309,44 @@ public partial class ResultViewModel : ObservableObject, IPageViewModel
             }
             Caption = image.Name;
             IsCalloutWarning = false;
-            CalloutText = tail is null
-                ? "이 모델은 출력값을 그대로 냅니다. 숫자는 결과 폴더의 파일에 들어 있어요."
-                : "잘라낸 뒤쪽 구간은 보드에서 net.so의 C 코드가 계산합니다. 모델 출력은 같은 계산을 PC에서 해 본 값이에요.";
+            CalloutText = tail is not null
+                ? RunWays.Of(_project.Model) == RunWays.Ort
+                    ? "뒤쪽 계산은 보드에서 ONNX Runtime이 보드의 CPU로 합니다. 모델 출력은 같은 계산을 PC에서 해 본 값이에요."
+                    : "잘라낸 뒤쪽 구간은 보드에서 net.so의 C 코드가 계산합니다. 모델 출력은 같은 계산을 PC에서 해 본 값이에요."
+                : split
+                    ? "뒤쪽 계산은 보드에서 ONNX Runtime이 합니다. PC에서 미리 계산하지 못해 NPU 부분의 출력만 보여 드려요."
+                    : "이 모델은 출력값을 그대로 냅니다. 숫자는 결과 폴더의 파일에 들어 있어요.";
         }
         UpdateBoxes();
     }
 
+    /// <summary>
+    /// The boxes the board's program reads for one check picture, from what the PC computed behind the NPU, in the
+    /// picture's pixels, best first; classes from 0 with the model file's names. Null when nothing there reads as boxes.
+    /// </summary>
+    private IReadOnlyList<Detection>? OrtDetections(ModelBoxes boxes, SimImageResult run, int pictureWidth, int pictureHeight)
+    {
+        if (ModelBoxes.InputSizeOf(_project.Model?.Facts) is not var (width, height))
+            return null;
+        var tailDir = _services.Projects.FoldersOf(_project).TailDir;
+        var picture = System.IO.Path.GetFileName(System.IO.Path.TrimEndingDirectorySeparator(run.ResultDir));
+        var compile = _project.Options.Compile;
+        if (boxes.FindInTail(tailDir, picture, width, height, compile.ThConf, compile.ThIou) is not { } found)
+            return null;
+        var letterbox = _project.Options.Convert.Letterbox;
+        return found.Select((box, index) =>
+        {
+            var b = ModelBoxes.ToPicture(box, width, height, pictureWidth, pictureHeight, letterbox);
+            var label = b.Class >= 0 && b.Class < boxes.Names.Count ? boxes.Names[b.Class] : b.Class.ToString(CultureInfo.InvariantCulture);
+            return new Detection(index, b.X1, b.Y1, b.X2, b.Y2, b.Score * 100, b.Class, label);
+        }).ToList();
+    }
+
     private static string Number(double? value) => value is { } v ? v.ToString("G3", CultureInfo.InvariantCulture) : "?";
+
+    /// <summary>"[1, 128, 80, 80]" for the simulator's "torch.Size([1, 128, 80, 80])".</summary>
+    private static string? ShapeText(string? shape) =>
+        shape is { } s && s.StartsWith("torch.Size(", StringComparison.Ordinal) && s.EndsWith(')') ? s["torch.Size(".Length..^1] : shape;
 
     // ---- which network is shown
     partial void OnIsInt8Changed(bool value) { if (value) UpdateBoxes(); }

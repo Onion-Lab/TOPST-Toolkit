@@ -166,8 +166,10 @@ public partial class ShellViewModel : ObservableObject
             if (Project.Model is { } m)
             {
                 parts.Add(ModelTitle(Project));
-                if (!string.IsNullOrEmpty(Project.Task)) parts.Add(PresetCatalog.DescribeKind(Project.Task, Project.Preset));
+                if (!string.IsNullOrEmpty(Project.Task)) parts.Add(ModelBoxes.KindText(_services.Projects, Project));
                 if (InputSizeOf(m.Facts) is { } size) parts.Add(size);
+                // the way it runs, where there is a choice (1 모델 "실행 방법"); none yet for a split model before the yes
+                if (RunWays.Offered(m) && RunWays.Of(m) is { } way) parts.Add("실행 방법 " + RunWays.Name(way));
             }
             else
             {
@@ -476,7 +478,7 @@ public partial class ShellViewModel : ObservableObject
             return;
 
         var hasModel = Project.Model is not null;
-        if (hasModel) Steps[0].State = Project.Model!.IsBlocked ? StepState.Bad : Project.Model.NeedsCut ? StepState.Warn : StepState.Ok;
+        if (hasModel) Steps[0].State = Project.Model!.IsBlocked ? StepState.Bad : Project.Model.NeedsCut || Project.Model.NeedsWay ? StepState.Warn : StepState.Ok;
         if (!ready)
             return;
         if (hasModel && !string.IsNullOrEmpty(Project.Task)) Steps[1].State = StepState.Ok;

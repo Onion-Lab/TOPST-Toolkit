@@ -1,7 +1,8 @@
 <UserControl x:Class="TopstToolkit.App.Shells.Rail.Pages.PerfPage"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:c="clr-namespace:TopstToolkit.App.Controls">
+             xmlns:c="clr-namespace:TopstToolkit.App.Controls"
+             xmlns:proj="clr-namespace:TopstToolkit.Core.Projects;assembly=TopstToolkit.Core">
     <!-- Step 6 "성능" in layout A. DataContext: PerfViewModel. -->
     <Grid Margin="32,22,32,20">
         <Grid Visibility="{Binding HasData, Converter={StaticResource VisibleWhen}, ConverterParameter=invert}">
@@ -9,7 +10,7 @@
             <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="420">
                 <c:VoxelArt Voxels="0,0,0;1,0,0;2,0,0;1,0,1;1,0,2" Unit="14" HorizontalAlignment="Center"/>
                 <TextBlock Text="아직 빌드하지 않았어요" Style="{StaticResource Text.Subtitle}" HorizontalAlignment="Center" Margin="0,18,0,6"/>
-                <TextBlock Text="4 빌드를 끝내면 보드에서의 추정 추론 시간과 메모리를 보여 드립니다." Style="{StaticResource Text.Secondary}" TextWrapping="Wrap" TextAlignment="Center"/>
+                <TextBlock Text="{Binding EmptyText}" Style="{StaticResource Text.Secondary}" TextWrapping="Wrap" TextAlignment="Center"/>
                 <Button Style="{StaticResource Button.Secondary}" Content="4 빌드로 가기" Command="{Binding GoToBuildCommand}" HorizontalAlignment="Center" Margin="0,16,0,0"/>
             </StackPanel>
         </Grid>
@@ -17,7 +18,8 @@
         <DockPanel Visibility="{Binding HasData, Converter={StaticResource VisibleWhen}}">
             <DockPanel DockPanel.Dock="Top" LastChildFill="False" Margin="0,0,0,16">
                 <TextBlock DockPanel.Dock="Left" Text="6 성능" Style="{StaticResource Page.Title}"/>
-                <c:Chip DockPanel.Dock="Left" Text="추정값" Kind="Info" Margin="10,0,0,0"/>
+                <c:Chip DockPanel.Dock="Left" Text="추정값" Kind="Info" Margin="10,0,0,0"
+                        Visibility="{Binding NoTime, Converter={StaticResource VisibleWhen}, ConverterParameter=invert}"/>
                 <TextBlock DockPanel.Dock="Right" Text="{Binding PageNote}" Style="{StaticResource Page.Note}"/>
             </DockPanel>
 
@@ -50,7 +52,24 @@
                         <Grid>
                             <Border Style="{StaticResource Card.NightGlow}"/>
                             <Border Style="{StaticResource Card.Night}" Padding="28,24">
-                                <DockPanel LastChildFill="False">
+                                <Grid>
+                                <!-- ONNX Runtime: no time and no FPS, only why (the user's decision of 2026-12-08) -->
+                                <DockPanel LastChildFill="True" Visibility="{Binding NoTime, Converter={StaticResource VisibleWhen}}">
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource Button.Secondary}" Command="{Binding OpenBoardRunCommand}" VerticalAlignment="Center" Margin="20,0,0,0"
+                                            ToolTip="보드 › 실행에서 사진이나 영상을 돌리면 한 장마다 걸린 시간이 나와요">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="보드에서 재 보기" VerticalAlignment="Center"/>
+                                            <c:Icon Glyph="ArrowRight" FontSize="12" Margin="7,0,0,0"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <StackPanel>
+                                        <TextBlock Text="보드에서의 실행 시간" Style="{StaticResource Text.Caption}" FontSize="13" Foreground="{StaticResource Brush.Night.Caption}"/>
+                                        <TextBlock Text="{x:Static proj:RunWayTimes.NoEstimateValue}" FontFamily="{StaticResource Font.Brand}" FontSize="30" FontWeight="Bold" Foreground="White"
+                                                   TextWrapping="Wrap" Margin="0,8,0,8"/>
+                                        <TextBlock Text="{x:Static proj:RunWayTimes.NoEstimateWhy}" Style="{StaticResource Text.Caption}" Foreground="{StaticResource Brush.Night.Caption}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </DockPanel>
+                                <DockPanel LastChildFill="False" Visibility="{Binding NoTime, Converter={StaticResource VisibleWhen}, ConverterParameter=invert}">
                                     <StackPanel DockPanel.Dock="Left">
                                         <TextBlock Text="보드에서의 추정 추론 시간" Style="{StaticResource Text.Caption}" FontSize="13" Foreground="{StaticResource Brush.Night.Caption}"/>
                                         <StackPanel Orientation="Horizontal" Margin="0,6,0,6">
@@ -72,6 +91,7 @@
                                         <TextBlock Text="전처리 · 후처리 시간 제외" Style="{StaticResource Text.Caption}" Foreground="{StaticResource Brush.Night.Caption}" TextAlignment="Right" Margin="0,2,0,0"/>
                                     </StackPanel>
                                 </DockPanel>
+                                </Grid>
                             </Border>
                         </Grid>
 
@@ -108,7 +128,7 @@
                 </ScrollViewer>
 
                 <StackPanel Grid.Column="2">
-                    <Border Style="{StaticResource Card}">
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,12" Visibility="{Binding NoTime, Converter={StaticResource VisibleWhen}, ConverterParameter=invert}">
                         <StackPanel>
                             <DockPanel LastChildFill="False" Margin="0,0,0,8">
                                 <TextBlock DockPanel.Dock="Left" Text="추정값이에요" Style="{StaticResource Text.Subtitle}"/>
@@ -118,7 +138,7 @@
                             <TextBlock Text="{Binding ClockNote}" Style="{StaticResource Text.Body}" FontSize="13" LineHeight="20" TextWrapping="Wrap"/>
                         </StackPanel>
                     </Border>
-                    <Border Style="{StaticResource Card}" Margin="0,12,0,0">
+                    <Border Style="{StaticResource Card}">
                         <StackPanel>
                             <TextBlock Text="네트워크" Style="{StaticResource Text.Subtitle}" Margin="0,0,0,8"/>
                             <ItemsControl ItemsSource="{Binding Network}" ItemTemplate="{StaticResource Part.Fact}" Focusable="False"/>

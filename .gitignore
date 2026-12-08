@@ -14,6 +14,9 @@ TestResults/
 # the board runner program, built from engine/board/topst_runner.c for the release
 engine/board/topst-runner
 
+# the ONNX Runtime execution provider for the NPU, built from engine/board/ort/telechips_ndolphin_ep.c for the release
+engine/board/ort/telechips_ndolphin_ep/libtelechips_ndolphin_ep.so
+
 # Python caches (the helper and zoo scripts leave them next to themselves)
 __pycache__/
 *.pyc

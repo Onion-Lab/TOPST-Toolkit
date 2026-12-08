@@ -46,6 +46,11 @@ public sealed class ProjectWorkspace
     /// answers and the values the PC computed for the check pictures (<see cref="Pipeline.TailFiles"/>). Made on demand.
     /// </summary>
     public string TailDir => Path.Combine(OutDir, "tail");
+    /// <summary>
+    /// The project's ONNX Runtime form (design §11 "ONNX Runtime으로 쓰기"): the model file ONNX Runtime runs on the board,
+    /// the check picture and the helpers' answers (<see cref="Pipeline.OrtFiles"/>). Made when it is exported.
+    /// </summary>
+    public string OrtDir => Path.Combine(OutDir, "ort");
     public string LogsDir => Path.Combine(Root, "logs");
 
     public ProjectWorkspace EnsureCreated()

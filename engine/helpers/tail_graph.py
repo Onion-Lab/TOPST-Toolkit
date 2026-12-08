@@ -104,6 +104,22 @@ def load_tail(model_path, cut_nodes):
         if any(i in behind for i in n.input) and not any(o in start for o in n.output):
             ordered.append(n)
             behind.update(o for o in n.output if o)
+    # only what the outputs need: when a cut tensor is also read in front of another cut (the NPU part of a split
+    # model hands over results it uses itself), the operators between the two cuts are the NPU's work, not the tail's
+    making = {o: n for n in ordered for o in n.output if o}
+    needed, seen = set(), set()
+    stack = [o.name for o in graph.output if o.name in behind]
+    while stack:
+        t = stack.pop()
+        if t in seen or t in start:
+            continue
+        seen.add(t)
+        n = making.get(t)
+        if n is None or id(n) in needed:
+            continue
+        needed.add(id(n))
+        stack.extend(i for i in n.input if i)
+    ordered = [n for n in ordered if id(n) in needed]
 
     for tensor, cut in start.items():
         shape = shapes.get(tensor)
@@ -371,10 +387,302 @@ def run_node(op, attrs, inputs, opset, outputs=1):
         w = np.asarray(inputs[1], dtype=FLOAT)
         b = np.asarray(inputs[2], dtype=FLOAT) if len(inputs) > 2 and inputs[2] is not None else None
         if not conv_is_pointwise(attrs, w):
-            raise TailError("only 1x1 convolutions without stride, padding or groups are supported behind a cut")
+            return [conv2d(np.asarray(x, dtype=FLOAT), w, b, attrs)]
         y = np.einsum("oc,nchw->nohw", w.reshape(w.shape[0], w.shape[1]), np.asarray(x, dtype=FLOAT)).astype(FLOAT)
         return [y if b is None else (y + b.reshape(1, -1, 1, 1)).astype(FLOAT)]
+    more = run_more(op, attrs, inputs, opset, outputs)
+    if more is not None:
+        return more
     raise TailError("operator %s is not supported" % op)
+
+
+# ------------------------------------------------------------- the rest of a split model, on the PC (2026-12-08)
+# The part of a split model that ONNX Runtime runs on the board's CPU is any part of a model: convolutions with
+# kernels, attention, the detector's own selection of the best boxes. These are for computing it on the PC from the
+# NPU's outputs (the result screen, the expected output of the package); the board code generator does not use them.
+
+def _ints(values, default):
+    return [int(v) for v in (values if values is not None else default)]
+
+
+def _pads(attrs, spatial, kernel, strides, dilations, size):
+    """[begin..., end...] for the spatial axes, auto_pad included."""
+    auto = attrs.get("auto_pad", "NOTSET")
+    if auto in ("SAME_UPPER", "SAME_LOWER"):
+        pads_begin, pads_end = [], []
+        for d in range(spatial):
+            out = -(-size[d] // strides[d])
+            total = max(0, (out - 1) * strides[d] + (kernel[d] - 1) * dilations[d] + 1 - size[d])
+            small, big = total // 2, total - total // 2
+            pads_begin.append(small if auto == "SAME_UPPER" else big)
+            pads_end.append(big if auto == "SAME_UPPER" else small)
+        return pads_begin + pads_end
+    if auto == "VALID":
+        return [0] * (2 * spatial)
+    return _ints(attrs.get("pads"), [0] * (2 * spatial))
+
+
+def _windows(x, kernel, strides, dilations, pads, fill):
+    """x [n, c, h, w] -> a view [n, c, out_h, out_w, kh, kw] of its windows (x padded with `fill`)."""
+    xp = np.pad(x, ((0, 0), (0, 0), (pads[0], pads[2]), (pads[1], pads[3])), mode="constant", constant_values=fill)
+    oh = (xp.shape[2] - dilations[0] * (kernel[0] - 1) - 1) // strides[0] + 1
+    ow = (xp.shape[3] - dilations[1] * (kernel[1] - 1) - 1) // strides[1] + 1
+    s = xp.strides
+    return np.lib.stride_tricks.as_strided(
+        xp, shape=(xp.shape[0], xp.shape[1], oh, ow, kernel[0], kernel[1]),
+        strides=(s[0], s[1], s[2] * strides[0], s[3] * strides[1], s[2] * dilations[0], s[3] * dilations[1]),
+        writeable=False)
+
+
+def conv2d(x, w, b, attrs):
+    """A 2-D convolution with any kernel, stride, padding, dilation and groups, in float32."""
+    if x.ndim != 4 or w.ndim != 4:
+        raise TailError("only 2-D convolutions are supported (input %s)" % (list(x.shape),))
+    n, c, h, wd = x.shape
+    m, cg, kh, kw = w.shape
+    groups = int(attrs.get("group", 1))
+    strides = _ints(attrs.get("strides"), [1, 1])
+    dilations = _ints(attrs.get("dilations"), [1, 1])
+    pads = _pads(attrs, 2, [kh, kw], strides, dilations, [h, wd])
+    win = _windows(x, [kh, kw], strides, dilations, pads, 0)
+    oh, ow = win.shape[2], win.shape[3]
+    if groups == 1:
+        y = np.tensordot(win, w, axes=([1, 4, 5], [1, 2, 3])).transpose(0, 3, 1, 2)
+    elif groups == c and cg == 1 and m == c:        # depthwise: one channel per filter
+        y = np.zeros((n, c, oh, ow), dtype=FLOAT)
+        for i in range(kh):
+            for j in range(kw):
+                y += win[:, :, :, :, i, j] * w[:, 0, i, j].reshape(1, -1, 1, 1)
+    else:
+        if c % groups or m % groups:
+            raise TailError("a convolution with %d groups over %d channels" % (groups, c))
+        grouped = win.reshape(n, groups, c // groups, oh, ow, kh, kw)
+        y = np.einsum("ngchwij,gmcij->ngmhw", grouped, w.reshape(groups, m // groups, cg, kh, kw)).reshape(n, m, oh, ow)
+    y = np.ascontiguousarray(y, dtype=FLOAT)
+    if b is not None:
+        y += b.reshape(1, -1, 1, 1)
+    return y
+
+
+def pool2d(op, attrs, x):
+    x = np.asarray(x, dtype=FLOAT)
+    if x.ndim != 4:
+        raise TailError("only 2-D pooling is supported")
+    kernel = _ints(attrs.get("kernel_shape"), [1, 1])
+    strides = _ints(attrs.get("strides"), [1, 1])
+    dilations = _ints(attrs.get("dilations"), [1, 1])
+    pads = _pads(attrs, 2, kernel, strides, dilations, list(x.shape[2:]))
+    if int(attrs.get("ceil_mode", 0)):
+        for d in range(2):                          # one more window where the last one would be cut short
+            size = x.shape[2 + d] + pads[d] + pads[d + 2] - dilations[d] * (kernel[d] - 1) - 1
+            if size % strides[d]:
+                pads[d + 2] += strides[d] - size % strides[d]
+    if op == "MaxPool":
+        return [_windows(x, kernel, strides, dilations, pads, -np.inf).max(axis=(4, 5)).astype(FLOAT)]
+    sums = _windows(x, kernel, strides, dilations, pads, 0).sum(axis=(4, 5))
+    if int(attrs.get("count_include_pad", 0)):
+        return [(sums / FLOAT(kernel[0] * kernel[1])).astype(FLOAT)]
+    ones = np.ones((1, 1) + x.shape[2:], dtype=FLOAT)
+    counts = _windows(ones, kernel, strides, dilations, pads, 0).sum(axis=(4, 5))
+    return [(sums / counts).astype(FLOAT)]
+
+
+def _reduce_axes(op, attrs, inputs, opset, rank):
+    since = 13 if op == "ReduceSum" else 18
+    axes = _axes(attrs, inputs, opset, since)
+    if axes is None:
+        if int(attrs.get("noop_with_empty_axes", 0)):
+            return ()
+        return tuple(range(rank))
+    return tuple(a + rank if a < 0 else a for a in axes)
+
+
+def _resize_scales(attrs, inputs, opset, shape):
+    """The output size of a Resize (opset 11 and later: X, roi, scales, sizes; opset 10 and Upsample: X, scales;
+    Upsample before opset 9: the scales attribute)."""
+    if len(inputs) < 2 or (opset < 11 and inputs[1] is None):
+        scales = np.asarray(attrs["scales"], dtype=np.float64).reshape(-1)
+        return scales, [int(np.floor(s * f)) for s, f in zip(shape, scales)]
+    if opset < 11 or len(inputs) == 2:
+        scales = np.asarray(inputs[1], dtype=np.float64).reshape(-1)
+        return scales, [int(np.floor(s * f)) for s, f in zip(shape, scales)]
+    sizes = inputs[3] if len(inputs) > 3 else None
+    if sizes is not None and np.asarray(sizes).size:
+        sizes = [int(v) for v in np.asarray(sizes).reshape(-1)]
+        return np.array([o / float(i) for o, i in zip(sizes, shape)]), sizes
+    scales = np.asarray(inputs[2], dtype=np.float64).reshape(-1)
+    return scales, [int(np.floor(s * f)) for s, f in zip(shape, scales)]
+
+
+def _source_coordinate(mode, out_index, scale, in_size, out_size):
+    if mode == "asymmetric":
+        return out_index / scale
+    if mode == "align_corners":
+        return out_index * (in_size - 1) / float(out_size - 1) if out_size > 1 else np.zeros_like(out_index, dtype=np.float64)
+    if mode == "pytorch_half_pixel":
+        return (out_index + 0.5) / scale - 0.5 if out_size > 1 else np.zeros_like(out_index, dtype=np.float64)
+    if mode in ("half_pixel", "half_pixel_symmetric"):
+        return (out_index + 0.5) / scale - 0.5
+    raise TailError("Resize with coordinate_transformation_mode %s is not supported" % mode)
+
+
+def resize(attrs, inputs, opset):
+    x = np.asarray(inputs[0])
+    scales, sizes = _resize_scales(attrs, inputs, opset, x.shape)
+    mode = attrs.get("mode", "nearest")
+    coords = attrs.get("coordinate_transformation_mode", "asymmetric" if opset < 11 else "half_pixel")
+    # before opset 11 a nearest Resize takes the pixel at or left of the spot (ONNX Runtime does the same)
+    nearest = attrs.get("nearest_mode", "round_prefer_floor" if opset >= 11 else "floor")
+    y = x
+    for axis, (scale, size) in enumerate(zip(scales, sizes)):
+        if size == y.shape[axis] and scale == 1:
+            continue
+        src = _source_coordinate(coords, np.arange(size, dtype=np.float64), scale, y.shape[axis], size)
+        if mode == "nearest":
+            if nearest == "floor":
+                index = np.floor(src)
+            elif nearest == "ceil":
+                index = np.ceil(src)
+            elif nearest == "round_prefer_ceil":
+                index = np.floor(src + 0.5)
+            else:
+                index = np.ceil(src - 0.5)
+            y = np.take(y, np.clip(index, 0, y.shape[axis] - 1).astype(np.int64), axis=axis)
+        elif mode == "linear":
+            src = np.clip(src, 0, y.shape[axis] - 1)
+            low = np.floor(src).astype(np.int64)
+            high = np.minimum(low + 1, y.shape[axis] - 1)
+            weight = (src - low).astype(FLOAT)
+            view = [1] * y.ndim
+            view[axis] = size
+            weight = weight.reshape(view)
+            y = (np.take(y, low, axis=axis) * (1 - weight) + np.take(y, high, axis=axis) * weight).astype(FLOAT)
+        else:
+            raise TailError("Resize with mode %s is not supported" % mode)
+    return y
+
+
+def _erf(x):
+    """erf in float32 (Abramowitz and Stegun 7.1.26, error below 1.5e-7)."""
+    x = np.asarray(x, dtype=np.float64)
+    sign = np.sign(x)
+    a = np.abs(x)
+    t = 1.0 / (1.0 + 0.3275911 * a)
+    y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * np.exp(-a * a)
+    return (sign * y).astype(FLOAT)
+
+
+def run_more(op, attrs, inputs, opset, outputs):
+    """The operators beyond the box maths of a detector; None for one that is not known here either."""
+    x = inputs[0] if inputs else None
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        if op == "MatMul":
+            return [np.matmul(np.asarray(x), np.asarray(inputs[1])).astype(np.result_type(x, inputs[1]))]
+        if op == "Gemm":
+            a, b = np.asarray(x, dtype=FLOAT), np.asarray(inputs[1], dtype=FLOAT)
+            if int(attrs.get("transA", 0)):
+                a = a.T
+            if int(attrs.get("transB", 0)):
+                b = b.T
+            y = FLOAT(attrs.get("alpha", 1.0)) * np.matmul(a, b)
+            if len(inputs) > 2 and inputs[2] is not None:
+                y = y + FLOAT(attrs.get("beta", 1.0)) * np.asarray(inputs[2], dtype=FLOAT)
+            return [y.astype(FLOAT)]
+        if op in ("MaxPool", "AveragePool"):
+            return pool2d(op, attrs, x)
+        if op == "GlobalAveragePool":
+            return [np.asarray(x, dtype=FLOAT).mean(axis=tuple(range(2, np.ndim(x))), keepdims=True).astype(FLOAT)]
+        if op == "GlobalMaxPool":
+            return [np.asarray(x).max(axis=tuple(range(2, np.ndim(x))), keepdims=True)]
+        if op in ("ReduceMax", "ReduceMin", "ReduceMean", "ReduceSum", "ReduceProd"):
+            axes = _reduce_axes(op, attrs, inputs, opset, np.ndim(x))
+            if not axes:
+                return [np.asarray(x)]
+            keep = bool(int(attrs.get("keepdims", 1)))
+            fn = {"ReduceMax": np.max, "ReduceMin": np.min, "ReduceMean": np.mean, "ReduceSum": np.sum,
+                  "ReduceProd": np.prod}[op]
+            return [np.asarray(fn(np.asarray(x), axis=axes, keepdims=keep)).astype(np.asarray(x).dtype)]
+        if op in ("ArgMax", "ArgMin"):
+            axis = int(attrs.get("axis", 0))
+            data = np.asarray(x)
+            if int(attrs.get("select_last_index", 0)):
+                data = np.flip(data, axis=axis)
+            index = np.argmax(data, axis=axis) if op == "ArgMax" else np.argmin(data, axis=axis)
+            if int(attrs.get("select_last_index", 0)):
+                index = data.shape[axis] - 1 - index
+            if int(attrs.get("keepdims", 1)):
+                index = np.expand_dims(index, axis)
+            return [index.astype(np.int64)]
+        if op == "TopK":
+            data = np.asarray(x)
+            k = int(np.asarray(inputs[1]).reshape(-1)[0]) if len(inputs) > 1 and inputs[1] is not None else int(attrs["k"])
+            axis = int(attrs.get("axis", -1))
+            largest = int(attrs.get("largest", 1))
+            # equal values keep the lower index first, as ONNX Runtime does
+            order = np.argsort(-data if largest else data, axis=axis, kind="stable")
+            index = np.take(order, np.arange(k), axis=axis)
+            return [np.take_along_axis(data, index, axis=axis), index.astype(np.int64)]
+        if op == "GatherElements":
+            data, index = np.asarray(x), np.asarray(inputs[1]).astype(np.int64)
+            axis = int(attrs.get("axis", 0))
+            index = np.where(index < 0, index + data.shape[axis], index)
+            return [np.take_along_axis(data, index, axis=axis)]
+        if op == "Resize" or op == "Upsample":
+            return [resize(attrs, inputs, opset if op == "Resize" else 9)]
+        if op == "Mod":
+            a, b = np.asarray(x), np.asarray(inputs[1])
+            return [np.fmod(a, b) if int(attrs.get("fmod", 0)) else np.mod(a, b)]
+        if op in ("Equal", "Greater", "Less", "GreaterOrEqual", "LessOrEqual"):
+            fn = {"Equal": np.equal, "Greater": np.greater, "Less": np.less, "GreaterOrEqual": np.greater_equal,
+                  "LessOrEqual": np.less_equal}[op]
+            return [fn(np.asarray(x), np.asarray(inputs[1]))]
+        if op in ("And", "Or", "Xor"):
+            fn = {"And": np.logical_and, "Or": np.logical_or, "Xor": np.logical_xor}[op]
+            return [fn(np.asarray(x), np.asarray(inputs[1]))]
+        if op == "Not":
+            return [np.logical_not(np.asarray(x))]
+        if op == "Where":
+            return [np.where(np.asarray(x), np.asarray(inputs[1]), np.asarray(inputs[2]))]
+        if op == "Erf":
+            return [_erf(x)]
+        if op == "HardSwish":
+            v = np.asarray(x, dtype=FLOAT)
+            return [(v * np.clip(v / FLOAT(6) + FLOAT(0.5), 0, 1)).astype(FLOAT)]
+        if op == "Mish":
+            v = np.asarray(x, dtype=FLOAT)
+            return [(v * np.tanh(np.log1p(np.exp(v)))).astype(FLOAT)]
+        if op == "PRelu":
+            v, slope = np.asarray(x, dtype=FLOAT), np.asarray(inputs[1], dtype=FLOAT)
+            return [np.where(v >= 0, v, v * slope).astype(FLOAT)]
+        if op == "BatchNormalization":
+            v = np.asarray(x, dtype=FLOAT)
+            shape = (1, -1) + (1,) * (v.ndim - 2)
+            scale, bias, mean, var = [np.asarray(t, dtype=FLOAT).reshape(shape) for t in inputs[1:5]]
+            return [((v - mean) / np.sqrt(var + FLOAT(attrs.get("epsilon", 1e-5))) * scale + bias).astype(FLOAT)]
+        if op == "LayerNormalization":
+            v = np.asarray(x, dtype=FLOAT)
+            axis = int(attrs.get("axis", -1))
+            axes = tuple(range(axis if axis >= 0 else v.ndim + axis, v.ndim))
+            mean = v.mean(axis=axes, keepdims=True)
+            var = ((v - mean) ** 2).mean(axis=axes, keepdims=True)
+            y = (v - mean) / np.sqrt(var + FLOAT(attrs.get("epsilon", 1e-5))) * np.asarray(inputs[1], dtype=FLOAT)
+            if len(inputs) > 2 and inputs[2] is not None:
+                y = y + np.asarray(inputs[2], dtype=FLOAT)
+            return [y.astype(FLOAT)]
+        if op == "Pad":
+            v = np.asarray(x)
+            if opset >= 11:
+                pads = [int(p) for p in np.asarray(inputs[1]).reshape(-1)]
+                value = np.asarray(inputs[2]).reshape(-1)[0] if len(inputs) > 2 and inputs[2] is not None else 0
+            else:
+                pads, value = [int(p) for p in attrs["pads"]], attrs.get("value", 0.0)
+            rank = v.ndim
+            width = [(pads[d], pads[d + rank]) for d in range(rank)]
+            mode = attrs.get("mode", "constant")
+            if mode == "constant":
+                return [np.pad(v, width, mode="constant", constant_values=value)]
+            return [np.pad(v, width, mode={"reflect": "reflect", "edge": "edge"}.get(mode, "edge"))]
+    return None
 
 
 def conv_is_pointwise(attrs, weights):
@@ -401,36 +709,63 @@ def evaluate(tail, values):
 # -------------------------------------------------------------------------------- what the NPU hands over
 
 class NpuTensor(object):
-    """One output tensor of the compiled network, as network.h describes it."""
+    """One output tensor of the compiled network, as network.h describes it.
 
-    def __init__(self, name, index, offset, size, dims, scale, zero_point):
+    source: the layer tensor an output copies, when the output has no layer of its own. A network of the kind
+    "unknown" that hands over a result it also uses itself gets an extra output the toolkit makes (GeneratedSlice_0
+    in the NPU part of yolo26n, 2026-12-08: a copy of Mul_10 with the same size and scale, made for the tensor
+    /model.4/cv2/act/Mul_output_0 that the next block reads as well). network.h names the layer tensor in the
+    custom post-processing list, at the same place as the output in the output list."""
+
+    def __init__(self, name, index, offset, size, dims, scale, zero_point, source=None):
         self.name, self.index, self.offset, self.size = name, index, offset, size
         self.dims, self.scale, self.zero_point = dims, scale, zero_point
+        self.source = source
 
     @property
     def padded_channels(self):
         return (self.dims[1] + 31) & 0xFFE0
 
     def to_dict(self):
-        return {"name": self.name, "index": self.index, "offset": self.offset, "size": self.size,
-                "dims": self.dims, "scale": self.scale}
+        found = {"name": self.name, "index": self.index, "offset": self.offset, "size": self.size,
+                 "dims": self.dims, "scale": self.scale}
+        if self.source:
+            found["source"] = self.source
+        return found
+
+    @property
+    def names(self):
+        """The names to look the tensor up by: its own, then the layer tensor it copies."""
+        return [self.name] + ([self.source] if self.source else [])
+
+
+_ACT_TENSOR = re.compile(
+    r"static\s+enlight_act_tensor_t\s+(\w+)\s*=\s*\{\s*(\w+)\s*,\s*\(void\*\)\s*\w+\s*,\s*(0x[0-9a-fA-F]+|\d+)\s*,"
+    r"\s*(\d+)\s*,\s*\d+\s*,\s*\d+\s*,\s*\{([^}]*)\}\s*,\s*([-+0-9.eE]+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*\"([^\"]*)\"")
+
+
+def _act_tensors(text):
+    """Every tensor network.h defines: variable -> (dtype, offset, size, dims, scale, zero point, output flag, name)."""
+    tensors = {}
+    for m in _ACT_TENSOR.finditer(text):
+        var, dtype, offset, size, dims, scale, zp, output, name = m.groups()
+        tensors[var] = (dtype, int(offset, 0), int(size), [int(d) for d in dims.split(",") if d.strip()],
+                        float(scale), int(zp), int(output), name)
+    return tensors
+
+
+def _network_instance(text):
+    block = re.search(r"enlight_network_t\s+network_instance\s*=\s*\{(.*?)\n\};", text, re.S)
+    if not block:
+        raise TailError("network.h has no network_instance")
+    return block.group(1)
 
 
 def read_network_header(path):
     """The output tensors of network.h, in the order of network_instance.output_tensors."""
     text = open(path, encoding="utf-8", errors="replace").read()
-    tensors = {}
-    pattern = re.compile(
-        r"static\s+enlight_act_tensor_t\s+(\w+)\s*=\s*\{\s*(\w+)\s*,\s*\(void\*\)\s*\w+\s*,\s*(0x[0-9a-fA-F]+|\d+)\s*,"
-        r"\s*(\d+)\s*,\s*\d+\s*,\s*\d+\s*,\s*\{([^}]*)\}\s*,\s*([-+0-9.eE]+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*\"([^\"]*)\"")
-    for m in pattern.finditer(text):
-        var, dtype, offset, size, dims, scale, zp, output, name = m.groups()
-        tensors[var] = (dtype, int(offset, 0), int(size), [int(d) for d in dims.split(",") if d.strip()],
-                        float(scale), int(zp), int(output), name)
-    block = re.search(r"enlight_network_t\s+network_instance\s*=\s*\{(.*?)\n\};", text, re.S)
-    if not block:
-        raise TailError("network.h has no network_instance")
-    listed = re.search(r"//output_tensors\s*\n\s*\{([^}]*)\}", block.group(1))
+    tensors = _act_tensors(text)
+    listed = re.search(r"//output_tensors\s*\n\s*\{([^}]*)\}", _network_instance(text))
     if not listed:
         raise TailError("network.h does not list its output tensors")
     result = []
@@ -441,11 +776,39 @@ def read_network_header(path):
         if dtype != "ENLIGHT_DTYPE_INT8" or not output or len(dims) != 4:
             raise TailError("output tensor %s is not an 8-bit output in the layout this generator knows" % name)
         result.append(NpuTensor(name, i, offset, size, dims, scale, zp))
+    # the layer tensors of a custom network's outputs (see NpuTensor.source)
+    if re.search(r"//post_proc\s*\n\s*ENLIGHT_POST_CUSTOM", _network_instance(text)):
+        custom = re.search(r"enlight_custom_postproc_t\s+post_ext_param\s*=\s*\{\s*\{([^}]*)\}", text)
+        sources = [v.strip().lstrip("&") for v in custom.group(1).split(",") if v.strip()] if custom else []
+        if len(sources) == len(result):
+            for tensor, var in zip(result, sources):
+                if var in tensors and tensors[var][7] != tensor.name:
+                    dims, scale = tensors[var][3], tensors[var][4]
+                    if dims == tensor.dims and abs(scale - tensor.scale) <= 1e-6 * max(1.0, abs(scale)):
+                        tensor.source = tensors[var][7]
     return result
 
 
+def read_network_input(path):
+    """What network.h says about the input: (the input tensor, the network's name, [channels, height, width])."""
+    text = open(path, encoding="utf-8", errors="replace").read()
+    inputs = [(var, t) for var, t in _act_tensors(text).items() if not t[6] and var.startswith("Input_")]
+    if len(inputs) != 1:
+        raise TailError("the compiled network has %d inputs, only networks with one input are supported" % len(inputs))
+    _, (dtype, offset, size, dims, scale, zp, _, name) = inputs[0]
+    instance = _network_instance(text)
+    named = re.search(r"//network_name\s*\n\s*\"([^\"]*)\"", instance)
+    sizes = re.search(r"//img_sizes\s*\n\s*\{([^}]*)\}", instance)
+    if not sizes:
+        raise TailError("network.h does not give the size of the input picture")
+    picture = [int(v) for v in sizes.group(1).split(",") if v.strip()]
+    if len(dims) != 4 or len(picture) != 3 or dims[1:] != picture:
+        raise TailError("network.h gives the input as %s for a picture of %s" % (dims, picture))
+    return NpuTensor(name, 0, offset, size, dims, scale, zp), (named.group(1) if named else ""), picture
+
+
 def layer_names(layers=None, layers_json=None, dump_dir=None):
-    """The toolkit's full layer names (<Kind>_<n>___<operator name>), from whichever source a caller has:
+    """The toolkit's full layer names (<Kind>_<n>__<operator name>), from whichever source a caller has:
     a text file with one name per line, the answer of read_enlight.py, or the *.oa.bin files of an INT8 dump."""
     import glob
     import json
@@ -461,30 +824,56 @@ def layer_names(layers=None, layers_json=None, dump_dir=None):
     raise TailError("no source for the layer names was given")
 
 
-def normalized(onnx_name):
-    """An ONNX operator name the way the toolkit writes it into its layer names."""
-    return re.sub(r"[^0-9A-Za-z_]", "_", onnx_name.lstrip("/"))
+def sanitized(onnx_name):
+    """An ONNX operator name the way the toolkit writes it into its layer names: <Kind>_<n>__<this>."""
+    return re.sub(r"[^0-9A-Za-z_]", "_", onnx_name)
+
+
+def layer_operators(npu_tensors, layer_names):
+    """NPU tensor name -> the (sanitized) name of the ONNX operator its layer was made from.
+
+    The toolkit names a layer <Kind>_<n>__<operator name with every other character as _> and network.h calls its
+    tensor <Kind>_<n>. An operator called /model.22/Conv gives Conv2d_57___model_22_Conv (three underscores: the
+    third one is the slash), one called Conv_422 gives Conv2d_73__Conv_422. layer_names are the full names (from
+    the quantized network or the dump file names)."""
+    found = {}
+    for tensor in npu_tensors:
+        for name in getattr(tensor, "names", [tensor.name]):
+            head = name + "__"
+            rest = set(full[len(head):] for full in layer_names if full.startswith(head))
+            if len(rest) == 1:
+                found[tensor.name] = rest.pop()
+                break
+    return found
 
 
 def match_inputs(tail, npu_tensors, layer_names):
-    """Which NPU output tensor holds each cut tensor: [(tail input, NpuTensor)].
-
-    The toolkit names a layer <Kind>_<n>___<operator name with / and . as _>, and network.h calls its tensor
-    <Kind>_<n>. layer_names are the full names (from the compatibility table or the dump file names)."""
-    short = {}
-    for full in layer_names:
-        if "___" in full:
-            head, rest = full.split("___", 1)
-            short[rest] = head
-    by_name = {t.name: t for t in npu_tensors}
+    """Which NPU output tensor holds each cut tensor: [(tail input, NpuTensor)]."""
+    by_operator = {}
+    for tensor in npu_tensors:
+        operator = layer_operators([tensor], layer_names).get(tensor.name)
+        if operator is not None:
+            by_operator[operator] = tensor
     pairs = []
     for name, shape, cut in tail.inputs:
-        tensor = by_name.get(short.get(normalized(cut), ""))
+        tensor = by_operator.get(sanitized(cut))
         if tensor is None:
             raise TailError("the compiled network has no output for the cut at %s (the toolkit may have merged that "
                             "operator into another layer)" % cut)
         pairs.append(((name, shape, cut), tensor))
     return pairs
+
+
+def dump_file(dump_dir, tensor):
+    """The file of an INT8 dump that holds the bytes of an NPU output tensor, or None."""
+    import glob
+    import os
+    for name in getattr(tensor, "names", [tensor.name]):
+        found = glob.glob(os.path.join(glob.escape(dump_dir), name + "__*.oa.bin")) \
+            + glob.glob(os.path.join(glob.escape(dump_dir), name + ".oa.bin"))
+        if len(found) == 1:
+            return found[0]
+    return None
 
 
 def npu_offsets(shape, tensor):

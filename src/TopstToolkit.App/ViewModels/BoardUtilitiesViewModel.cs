@@ -42,7 +42,8 @@ public partial class UtilityStepRow(string key, string title, string detail = ""
 
 /// <summary>
 /// 보드 › 유틸리티 (design §5.10, docs/mockups/mockup-board-python.html): programs the user may put on the board,
-/// none of which the board page needs. For now Python 3.12; ONNX Runtime with the NPU execution provider comes next.
+/// none of which the board page needs: Python 3.12 (this class), ONNX Runtime with the NPU execution provider
+/// (<see cref="Ort"/>) and libraries (<see cref="Libraries"/>).
 /// </summary>
 public partial class BoardUtilitiesViewModel : ObservableObject
 {
@@ -72,12 +73,20 @@ public partial class BoardUtilitiesViewModel : ObservableObject
             Catalog = null;
         }
         Python = Catalog?.Utilities.FirstOrDefault(u => u.Id == "python");
+        Libraries = new BoardLibrariesViewModel(services, shell);
+        Libraries.PropertyChanged += OnLibrariesChanged;
+        Ort = new BoardOrtViewModel(services, shell, this, helpers);
+        Ort.PropertyChanged += OnOrtChanged;
         if (Python is null)
             Problem = "보드 유틸리티 목록(engine\\board\\utilities.json)을 찾지 못했어요. TOPST Toolkit을 다시 설치해 주세요.";
     }
 
     public BoardUtilityCatalog? Catalog { get; }
     public BoardUtilitySpec? Python { get; }
+    /// <summary>The library card under the programs (docs/mockups/mockup-board-libraries.html).</summary>
+    public BoardLibrariesViewModel Libraries { get; }
+    /// <summary>ONNX Runtime with the NPU execution provider, the second program (docs/mockups/mockup-onnxruntime.html).</summary>
+    public BoardOrtViewModel Ort { get; }
     private BoardConnection Board => _shell.Board;
 
     [ObservableProperty] private string _problem = "";
@@ -85,14 +94,14 @@ public partial class BoardUtilitiesViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ChipText), nameof(ChipKind), nameof(Title), nameof(IsNotInstalled), nameof(IsConfirm), nameof(IsInstalling),
         nameof(IsInstalled), nameof(IsFailed), nameof(IsLoading), nameof(IsSelected), nameof(PutText), nameof(Meta), nameof(ShowsDescription),
-        nameof(ShowsMeta), nameof(HeaderNote))]
+        nameof(ShowsMeta), nameof(HeaderNote), nameof(ShowsPythonCard), nameof(PillTitle), nameof(PillTip), nameof(PythonPutText))]
     [NotifyCanExecuteChangedFor(nameof(InstallCommand), nameof(StartInstallCommand), nameof(RemoveCommand))]
     private UtilityCardState _state = UtilityCardState.Loading;
 
     /// <summary>What the board has (null until read).</summary>
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(Title), nameof(Meta), nameof(InstalledMeta), nameof(CommandLine), nameof(CommandHelp), nameof(PutText),
-        nameof(FreeText), nameof(CommandName), nameof(SpaceText))]
+        nameof(FreeText), nameof(CommandName), nameof(SpaceText), nameof(PillTitle), nameof(PythonPutText), nameof(FreeOnBoardText))]
     private BoardUtilityState? _boardState;
 
     /// <summary>This PC downloaded the file before: the install sends it without downloading.</summary>
@@ -111,7 +120,7 @@ public partial class BoardUtilitiesViewModel : ObservableObject
     /// <summary>The line under the name while installing, once installed, and after a failure.</summary>
     public string HeaderNote => State switch
     {
-        UtilityCardState.Installing => $"{ElapsedText} · 받은 뒤 SHA-256을 확인해요",
+        UtilityCardState.Installing => IsStopping ? "멈추는 중이에요. 보드에 넣던 것은 지워요." : $"{ElapsedText} · 받은 뒤 SHA-256을 확인해요",
         UtilityCardState.Installed => InstalledMeta,
         UtilityCardState.Failed => "보드는 그대로예요. 쓰던 임시 파일은 지웠어요.",
         _ => "",
@@ -135,7 +144,7 @@ public partial class BoardUtilitiesViewModel : ObservableObject
     public string ChipText => State switch
     {
         UtilityCardState.Loading => "확인 중",
-        UtilityCardState.Installing => $"설치 중 {Overall * 100:0}%",
+        UtilityCardState.Installing => IsStopping ? "멈추는 중" : $"설치 중 {Overall * 100:0}%",
         UtilityCardState.Installed => "설치됨",
         UtilityCardState.Failed => "설치 못 함",
         _ => "설치 안 됨",
@@ -175,9 +184,12 @@ public partial class BoardUtilitiesViewModel : ObservableObject
     public string FolderText => Python is null || Catalog is null ? "" : Catalog.FolderOf(Python);
     public string RootText => Catalog?.Root ?? "/opt/topst-toolkit";
 
-    /// <summary>The command it gets (or got): <c>python3</c>, or <c>python3.12</c> where the board has a python3 of its own.</summary>
+    /// <summary>
+    /// What starts it: the command it gets (or got), <c>python3</c>, or <c>python3.12</c> where the board has a python3 of
+    /// its own. Where the board has both names of its own the app makes no command: then it is the program's path.
+    /// </summary>
     public string CommandName => Python is null ? "python3" : BoardState is { } s
-        ? (s.Installed ? s.Command(Python) : null) ?? s.PlannedCommand(Python)
+        ? (s.Installed ? s.Command(Python) : s.PlannedCommand(Python)) ?? $"{FolderText}/{Python.Program}"
         : Python.Commands[^1];
 
     public string InstalledMeta
@@ -205,7 +217,44 @@ public partial class BoardUtilitiesViewModel : ObservableObject
     /// <summary>The right column: what the app put into its folder on the board.</summary>
     public string PutText => BoardState is { Installed: true } s ? $"파이썬 · 약 {BoardAgent.Mb(s.Bytes > 0 ? s.Bytes : Python?.InstalledBytes ?? 0)}" : IsLoading ? "확인 중" : "없음";
 
+    /// <summary>The right column's 파이썬 line.</summary>
+    public string PythonPutText => BoardState is { Installed: true } s ? $"약 {BoardAgent.Mb(s.Bytes > 0 ? s.Bytes : Python?.InstalledBytes ?? 0)}" : IsLoading ? "확인 중" : "없음";
+
     public string BoardFreeText => BoardState is { FreeBytes: > 0 } s ? $"{BoardAgent.Mb(s.FreeBytes)} 남음" : "";
+
+    /// <summary>The board's free space, from whichever of the cards read it last.</summary>
+    public string FreeOnBoardText => _freeOnBoard.Length > 0 ? _freeOnBoard
+        : BoardFreeText.Length > 0 ? BoardFreeText : Ort.BoardFreeText.Length > 0 ? Ort.BoardFreeText : Libraries.BoardFreeText;
+
+    private string _freeOnBoard = "";
+
+    private void NoteFree(string text)
+    {
+        if (text.Length == 0)
+            return;
+        _freeOnBoard = text;
+        OnPropertyChanged(nameof(FreeOnBoardText));
+    }
+
+    /// <summary>The right column's second card: what to know about ONNX Runtime while its card is in use, else how libraries are found.</summary>
+    public bool ShowsLibraryNotes => !Ort.ShowsNotes;
+
+    // ---------------------------------------------------------------- the programs' pills (mockup-board-libraries.html)
+
+    /// <summary>The installed Python's card opened from its pill.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowsPythonCard), nameof(PillTip))]
+    private bool _isPythonOpen;
+
+    /// <summary>The whole Python card: while it is not there, while the user is in the middle of it, or opened from its pill.</summary>
+    public bool ShowsPythonCard => Python is not null && (State is UtilityCardState.NotInstalled or UtilityCardState.Confirm or UtilityCardState.Installing
+        or UtilityCardState.Failed || (State == UtilityCardState.Installed && IsPythonOpen));
+
+    public string PillTitle => IsInstalled && BoardState?.Version is { Length: > 0 } v ? $"파이썬 {v}" : "파이썬";
+    public string PillTip => !IsInstalled ? "앱의 파이썬 3.12를 보드에 설치할 수 있어요" : IsPythonOpen ? "파이썬 칸 접기" : "파이썬 칸 열기 (쓰는 법, 지우기)";
+
+    [RelayCommand]
+    private void TogglePython() => IsPythonOpen = !IsPythonOpen;
 
     public string ElapsedText => (_shownElapsed ?? _watch.Elapsed) is var e && (_shownElapsed is not null || _watch.IsRunning || e > TimeSpan.Zero)
         ? $"지난 시간 {(int)e.TotalMinutes:00}:{e.Seconds:00}" : "";
@@ -215,14 +264,66 @@ public partial class BoardUtilitiesViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(BoardFreeText));
         OnPropertyChanged(nameof(HeaderNote));
+        NoteFree(BoardFreeText);
+        Ort?.OnPythonChanged();
+    }
+
+    partial void OnStateChanged(UtilityCardState value) => Ort?.OnPythonChanged();
+
+    private void OnLibrariesChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(BoardLibrariesViewModel.BoardFreeText))
+        {
+            NoteFree(Libraries.BoardFreeText);
+            OnPropertyChanged(nameof(FreeOnBoardText));
+        }
+    }
+
+    private void OnOrtChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        switch (e.PropertyName)
+        {
+            case nameof(BoardOrtViewModel.BoardFreeText):
+                NoteFree(Ort.BoardFreeText);
+                break;
+            case nameof(BoardOrtViewModel.ShowsNotes):
+                OnPropertyChanged(nameof(ShowsLibraryNotes));
+                break;
+            case nameof(BoardOrtViewModel.State):
+                // one thing at a time on the board: no Python install or removal while ONNX Runtime goes in
+                InstallCommand.NotifyCanExecuteChanged();
+                StartInstallCommand.NotifyCanExecuteChanged();
+                RemoveCommand.NotifyCanExecuteChanged();
+                break;
+        }
     }
 
     // ---------------------------------------------------------------- reading the board
 
     public Task Ready { get; private set; } = Task.CompletedTask;
 
-    /// <summary>Reads what the board has, when the tab shows (not in the middle of an install).</summary>
-    public Task RefreshAsync() => State is UtilityCardState.Installing or UtilityCardState.Confirm ? Task.CompletedTask : Ready = ReadAsync();
+    /// <summary>Reads what the board has, when the tab shows (not in the middle of an install); the other cards too.</summary>
+    public Task RefreshAsync()
+    {
+        var libraries = Libraries.RefreshAsync();
+        var ort = Ort.RefreshAsync();
+        var python = State is UtilityCardState.Installing or UtilityCardState.Confirm || Ort.IsInstalling ? Task.CompletedTask : ReadAsync();
+        return Ready = Task.WhenAll(python, libraries, ort);
+    }
+
+    /// <summary>Reads the Python card again (the ONNX Runtime card put Python on the board, then stopped).</summary>
+    internal Task ReadPythonAsync() => State is UtilityCardState.Installing or UtilityCardState.Confirm ? Task.CompletedTask : ReadAsync();
+
+    /// <summary>The ONNX Runtime card put the app's Python on the board on its way: this card shows it as installed.</summary>
+    internal void AdoptPython(BoardUtilityState state)
+    {
+        BoardState = state;
+        IsDownloaded = true;
+        ErrorTitle = ErrorHelp = "";
+        State = state.Installed ? UtilityCardState.Installed : UtilityCardState.NotInstalled;
+        // Python packages can go to the board now
+        _ = Libraries.RefreshAsync();
+    }
 
     private async Task ReadAsync()
     {
@@ -273,7 +374,7 @@ public partial class BoardUtilitiesViewModel : ObservableObject
 
     // ---------------------------------------------------------------- install
 
-    private bool CanInstall() => Python is not null && State is UtilityCardState.NotInstalled or UtilityCardState.Failed;
+    private bool CanInstall() => Python is not null && !Ort.IsInstalling && State is UtilityCardState.NotInstalled or UtilityCardState.Failed;
 
     /// <summary>[설치]: shows what will happen before anything does.</summary>
     [RelayCommand(CanExecute = nameof(CanInstall))]
@@ -286,7 +387,7 @@ public partial class BoardUtilitiesViewModel : ObservableObject
     [RelayCommand]
     private void CancelConfirm() => State = BoardState is { Installed: true } ? UtilityCardState.Installed : UtilityCardState.NotInstalled;
 
-    private bool CanStartInstall() => State is UtilityCardState.Confirm or UtilityCardState.Failed;
+    private bool CanStartInstall() => !Ort.IsInstalling && State is UtilityCardState.Confirm or UtilityCardState.Failed;
 
     [RelayCommand(CanExecute = nameof(CanStartInstall))]
     private async Task StartInstallAsync()
@@ -313,6 +414,9 @@ public partial class BoardUtilitiesViewModel : ObservableObject
             Overall = 1;
             State = BoardState.Installed ? UtilityCardState.Installed : UtilityCardState.NotInstalled;
             _shell.PostLog($"보드 유틸리티: {Python.Title} 설치 ({FolderText}, {CommandName})");
+            // Python packages can go to the board now, and ONNX Runtime has what it goes into
+            _ = Libraries.RefreshAsync();
+            _ = Ort.RefreshAsync();
         }
         catch (OperationCanceledException)
         {
@@ -331,14 +435,32 @@ public partial class BoardUtilitiesViewModel : ObservableObject
         }
         finally
         {
+            IsStopping = false;
             _watch.Stop();
             _clock.Stop();
             OnPropertyChanged(nameof(ElapsedText));
         }
     }
 
-    [RelayCommand]
-    private void CancelInstall() => _cts?.Cancel();
+    /// <summary>
+    /// [취소] was pressed: the install is ending. On a real board that takes some seconds (the upload stops, what was
+    /// put on the board is removed, the board is read again), so the card says it at once.
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HeaderNote), nameof(ChipText))]
+    [NotifyCanExecuteChangedFor(nameof(CancelInstallCommand))]
+    private bool _isStopping;
+
+    private bool CanCancelInstall() => !IsStopping;
+
+    [RelayCommand(CanExecute = nameof(CanCancelInstall))]
+    private void CancelInstall()
+    {
+        if (State != UtilityCardState.Installing)
+            return;
+        IsStopping = true;
+        _cts?.Cancel();
+    }
 
     [RelayCommand]
     private Task RetryAsync() => StartInstallAsync();
@@ -433,22 +555,34 @@ public partial class BoardUtilitiesViewModel : ObservableObject
 
     // ---------------------------------------------------------------- installed
 
-    private bool CanRemove() => State == UtilityCardState.Installed;
+    private bool CanRemove() => State == UtilityCardState.Installed && !Ort.IsInstalling;
 
     [RelayCommand(CanExecute = nameof(CanRemove))]
     private async Task RemoveAsync()
     {
         if (Python is null || Catalog is null || Board.Ssh is not { } ssh)
             return;
-        if (!_services.Dialogs.Confirm("보드에서 지우기",
-                $"보드에서 {Python.Name.Object} 지울까요? 앱이 만든 {CommandName} 명령도 함께 지워요. 보드에 원래 있던 파이썬은 그대로예요."))
+        var packages = Libraries.PythonPackages;
+        var also = packages.Count > 0 ? $" 이 파이썬에 넣은 패키지 {packages.Count}개({string.Join(", ", packages.Take(3).Select(p => p.Title))})도 같이 지워요." : "";
+        // ONNX Runtime lives in this Python: without it nothing on the board could run it
+        var ort = Ort.IsOnBoard;
+        if (ort)
+            also += " 이 파이썬에 넣은 ONNX Runtime과 NPU 실행 공급자도 같이 지워요.";
+        var command = BoardState?.Command(Python) is { } made ? $" 앱이 만든 {made} 명령도 함께 지워요." : "";
+        if (!_services.Dialogs.Confirm($"보드에서 {Python.Name.Object} 지울까요?",
+                $"{command}{also} 보드에 원래 있던 파이썬은 그대로예요.".TrimStart(), "지우기", danger: true))
             return;
         State = UtilityCardState.Loading;
         try
         {
             BoardState = await new BoardUtilityInstaller(ssh, Catalog).RemoveAsync(Python);
             State = BoardState.Installed ? UtilityCardState.Installed : UtilityCardState.NotInstalled;
+            IsPythonOpen = false;
             _shell.PostLog($"보드 유틸리티: {Python.Name.Object} 지웠어요");
+            if (packages.Count > 0)
+                await Libraries.RemovePythonPackagesAsync();
+            if (ort || Ort.IsOffered)
+                await Ort.RemoveWithPythonAsync();
         }
         catch (BoardUtilityException ex)
         {

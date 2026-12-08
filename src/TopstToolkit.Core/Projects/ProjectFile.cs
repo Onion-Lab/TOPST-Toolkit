@@ -88,6 +88,14 @@ public sealed class ProjectModel
     /// <summary>Where the staged model was cut, if it was.</summary>
     public ModelCut? Cut { get; set; }
 
+    /// <summary>
+    /// How the board runs the model (design §11, 2026-12-08): <c>basic</c> (기본: the compiled network and board code, run
+    /// by tcnnapp or the app's runner) or <c>ort</c> (ONNX Runtime: one model file, the NPU part through the execution
+    /// provider and the rest on the board's CPU). Null until the user picks one: the recommendation of
+    /// <see cref="RunWays"/> counts then. A new model starts without one.
+    /// </summary>
+    public string? RunWay { get; set; }
+
     /// <summary>The check found a tail the NPU cannot run and no cut has been chosen yet (design §5.7).</summary>
     [JsonIgnore]
     public bool NeedsCut => Check is { Outcome: "tail" } && Cut is null;
@@ -96,9 +104,16 @@ public sealed class ProjectModel
     [JsonIgnore]
     public bool IsBlocked => Check is { Outcome: "blocked" };
 
+    /// <summary>
+    /// Only ONNX Runtime can run this model and the user has not said yes to it yet (<see cref="RunWays"/>), or its NPU part
+    /// is still to be cut (<see cref="RunWays.NeedsSplitCut"/>: the yes cuts it).
+    /// </summary>
+    [JsonIgnore]
+    public bool NeedsWay => RunWays.IsSplit(this) && (RunWay != RunWays.Ort || RunWays.NeedsSplitCut(this));
+
     /// <summary>Nothing about the model itself stands in the way of the next steps.</summary>
     [JsonIgnore]
-    public bool IsReady => !NeedsCut && !IsBlocked;
+    public bool IsReady => !NeedsCut && !IsBlocked && !NeedsWay;
 }
 
 /// <summary>
@@ -110,8 +125,9 @@ public sealed class ModelCheckRecord
     public DateTimeOffset CheckedAt { get; set; }
     public double ElapsedSec { get; set; }
     /// <summary>
-    /// <c>clean</c> (everything runs), <c>tail</c> (what cannot run is a tail that can be cut off), <c>blocked</c>
-    /// (cutting does not help), <c>listed</c> (layers that cannot run are known, but not where they are: no graph for
+    /// <c>clean</c> (everything runs), <c>tail</c> (what cannot run is a tail that can be cut off), <c>split</c> (what
+    /// cannot run sits in the middle: the NPU runs the part in front of it and ONNX Runtime the rest on the board's CPU),
+    /// <c>blocked</c> (neither helps), <c>listed</c> (layers that cannot run are known, but not where they are: no graph for
     /// this format, or the names did not match) or <c>failed</c> (the check itself did not finish).
     /// </summary>
     public string Outcome { get; set; } = "";
@@ -129,6 +145,45 @@ public sealed class ModelCheckRecord
     public ProposedCut? Proposal { get; set; }
     /// <summary>The graph analysis (<c>graph_model.py</c>), relative. Made again when missing.</summary>
     public string? Graph { get; set; }
+
+    /// <summary>
+    /// Operator types the converter's model reader stopped at ("not supported layer (MatMul)"). It stops at the first one,
+    /// so the check runs again on the part the NPU would get until that part reads (yolo26n: ReduceMax, then MatMul).
+    /// </summary>
+    public List<string> BadTypes { get; set; } = [];
+    /// <summary>How many times the converter checked the model or a part of it.</summary>
+    public int Rounds { get; set; } = 1;
+    /// <summary>For <c>split</c>: the NPU part and the rest.</summary>
+    public SplitFacts? Split { get; set; }
+    /// <summary>The whole model on the board's CPU with ONNX Runtime, estimated in ms (for the comparison on the screen).</summary>
+    public double? AllCpuMs { get; set; }
+}
+
+/// <summary>The NPU part of a split model and the rest that ONNX Runtime runs on the board's CPU (graph_model.py).</summary>
+public sealed class SplitFacts
+{
+    public int NpuOps { get; set; }
+    public int CpuOps { get; set; }
+    /// <summary>How many tensors the NPU part hands over ("나뉘는 곳").</summary>
+    public int Handovers { get; set; }
+    /// <summary>The NPU part's share of the model's multiply-accumulates, 0..1.</summary>
+    public double? NpuShare { get; set; }
+    /// <summary>The rest on the board's CPU (one thread, ONNX Runtime), estimated in ms.</summary>
+    public double? CpuMs { get; set; }
+    /// <summary>Learned layers are in the rest (they always are when the split is needed).</summary>
+    public bool CpuHasLearned { get; set; }
+    /// <summary>Where the operators that cannot run sit inside the rest, 0 = at the split, 1 = at the output.</summary>
+    public List<double> Ticks { get; set; } = [];
+    public List<BlockingGroup> Blocking { get; set; } = [];
+}
+
+/// <summary>Operators the NPU cannot run, by type.</summary>
+public sealed class BlockingGroup
+{
+    public string Op { get; set; } = "";
+    public int Count { get; set; }
+    /// <summary>Learned layers lie behind one of them (it is in the middle of the model, not among its last calculations).</summary>
+    public bool Middle { get; set; }
 }
 
 /// <summary>A layer the NPU cannot run.</summary>
@@ -154,6 +209,8 @@ public sealed class ProposedCut
     public List<string> Nodes { get; set; } = [];
     public int KeptOps { get; set; }
     public int AwayOps { get; set; }
+    /// <summary>What the board's CPU needs with ONNX Runtime for the part behind this cut, estimated in ms.</summary>
+    public double? CpuMs { get; set; }
 }
 
 /// <summary>Where the staged model was cut: the result of each named operator is an output, everything behind is gone.</summary>
@@ -165,6 +222,13 @@ public sealed class ModelCut
     public string? Decoder { get; set; }
     public int KeptOps { get; set; }
     public int AwayOps { get; set; }
+    /// <summary>The NPU part of a split model: the rest runs only with ONNX Runtime (<see cref="RunWays"/>).</summary>
+    public bool Split { get; set; }
+    /// <summary>The operators behind the cut that the model's outputs need, and the board's CPU time for them with ONNX Runtime (ms).</summary>
+    public int CpuOps { get; set; }
+    public double? CpuMs { get; set; }
+    /// <summary>Operator types behind the cut that the app's board code generator does not turn into C; null when not known.</summary>
+    public List<string>? BoardCodeGaps { get; set; }
 }
 
 /// <summary>What model inspection found; shown on the model step and used to guess a preset.</summary>

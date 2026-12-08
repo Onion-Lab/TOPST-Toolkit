@@ -146,8 +146,43 @@ public static class ErrorClassifier
         var op = end > start ? line[start..end] : "?";
         var origin = OperatorOrigins.TryGetValue(op, out var o) ? o + " " : "";
         return Unsupported($"NPU가 지원하지 않는 연산이 있어요 ({op})",
-            origin + "이 연산이 없는 모델을 쓰거나, 이 연산 앞에서 모델을 잘라 주세요.", line);
+            origin + "이 연산이 없는 모델을 쓰거나, 이 연산 앞에서 모델을 잘라 주세요.", line) with
+        {
+            Operator = end > start && op.All(c => char.IsLetterOrDigit(c) || c == '_') ? op : null,
+        };
     }
+
+    /// <summary>Where an operator type usually comes from (attention's MatMul ...), in a few words; null when not known.</summary>
+    public static string? OriginOf(string op) => OperatorOrigins.TryGetValue(op, out var origin) ? origin : null;
+
+    // The same in a few words, for narrow lists (the operators that split a model, on 1 모델).
+    private static readonly Dictionary<string, string> OperatorBriefs = new(StringComparer.Ordinal)
+    {
+        ["Sqrt"] = "LayerNorm · GroupNorm 같은 정규화",
+        ["Erf"] = "GELU 활성화",
+        ["MatMul"] = "어텐션 블록의 행렬 곱",
+        ["Einsum"] = "어텐션 블록의 행렬 곱",
+        ["Mod"] = "창 어텐션의 위치 계산",
+        ["Range"] = "위치 계산",
+        ["CumSum"] = "위치 인코딩",
+        ["ReduceMax"] = DetectionPostProcess,
+        ["ReduceMin"] = DetectionPostProcess,
+        ["NonMaxSuppression"] = DetectionPostProcess,
+        ["TopK"] = DetectionPostProcess,
+        ["GatherElements"] = DetectionPostProcess,
+        ["Expand"] = "채널 주의(attention) 블록",
+        ["InstanceNormalization"] = "GroupNorm · InstanceNorm",
+    };
+
+    /// <summary>What <see cref="BriefOf"/> says for the operators of a detector's own box maths.</summary>
+    public const string DetectionPostProcess = "검출 후처리";
+
+    /// <summary>
+    /// Where an operator usually comes from, in a few words ("어텐션 블록의 행렬 곱"); "NPU가 지원하지 않는 연산" when
+    /// that is not known. <paramref name="inTheMiddle"/>: learned layers follow it, so it is no detector's post-processing.
+    /// </summary>
+    public static string BriefOf(string op, bool inTheMiddle = false) =>
+        OperatorBriefs.TryGetValue(op, out var brief) && !(inTheMiddle && brief == DetectionPostProcess) ? brief : "NPU가 지원하지 않는 연산";
 
     private static ToolError Options(string detail, string evidence) =>
         new(ToolErrorCode.InvalidOptions, "설정이 빠졌거나 맞지 않아요", detail, SuggestedAction.GoToConvert, evidence);

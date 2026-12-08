@@ -34,6 +34,15 @@ public sealed class StepResult
     public string? BoardPostProcess { get; init; }
 }
 
+/// <summary>What writing the ONNX Runtime form of a project gave (<see cref="StepRunner.WriteOrtModelAsync"/>).</summary>
+/// <param name="Model">The written model file, or null.</param>
+/// <param name="Problem">Why there is none, as a sentence for the user; null when it was written.</param>
+public sealed record OrtModelResult(ToolRunResult? Run, OrtModelReport? Value, string? Model, string? Problem)
+{
+    public bool Success => Model is not null;
+    public bool Cancelled => Run?.Cancelled == true;
+}
+
 /// <summary>
 /// What generating the board code for the part behind a cut gave (<see cref="StepRunner.GenerateTailAsync"/>): the
 /// source when there is one, otherwise a reason in a few words for the stage card.
@@ -364,6 +373,48 @@ public sealed class StepRunner
     }
 
     /// <summary>
+    /// Writes the ONNX Runtime form of a built network (design §11 "ONNX Runtime으로 쓰기") into <paramref name="ortDir"/>:
+    /// <c>&lt;stem&gt;_npu.onnx</c>, and with <paramref name="dumpDir"/> (the INT8 dump of a check picture) that picture as
+    /// the bytes the model takes and what the PC computes for it. Reads the layer names of the quantized network first
+    /// (they connect the outputs in <c>network.h</c> to the operators of the model). Earlier results in the folder are
+    /// removed first, so nothing stale is left when it fails.
+    /// </summary>
+    /// <param name="model">The model whose outputs the written file gives: the user's original.</param>
+    /// <param name="staged">The file the toolkit compiled: <paramref name="model"/>, or what the app cut out of it.</param>
+    /// <param name="ssdVariance">The two variances of a network converted with the toolkit's SSD post-processing.</param>
+    public async Task<OrtModelResult> WriteOrtModelAsync(string model, string staged, string int8Network, string compilerOutputDir,
+        string ortDir, string stem, string? dumpDir, string producer, string sdk, CancellationToken ct = default,
+        IReadOnlyList<double>? ssdVariance = null)
+    {
+        Directory.CreateDirectory(ortDir);
+        var onnx = Path.Combine(ortDir, OrtFiles.ModelName(stem));
+        var layersJson = Path.Combine(ortDir, OrtFiles.Layers);
+        var answer = Path.Combine(ortDir, OrtFiles.Answer);
+        var sample = Path.Combine(ortDir, OrtFiles.SampleInput);
+        var expected = Path.Combine(ortDir, OrtFiles.SampleOutput);
+        DeleteStale([.. Directory.EnumerateFiles(ortDir, "*" + OrtFiles.ModelSuffix), layersJson, answer, sample, expected]);
+
+        var layers = await ReadEnlightAsync(int8Network, ct).ConfigureAwait(false);
+        var layersAnswer = Path.Combine(layers.Run.WorkingDirectory, "read_enlight.json");
+        if (layers.Run.Cancelled)
+            return new OrtModelResult(layers.Run, null, null, OrtFiles.ProblemText("cancelled"));
+        if (layers.Value is not { Ok: true, Layers.Count: > 0 } || !File.Exists(layersAnswer))
+            return new OrtModelResult(layers.Run, null, null, OrtFiles.ProblemText("layers"));
+        File.Copy(layersAnswer, layersJson, overwrite: true);
+
+        var written = await _session.Helpers.WriteOrtModelAsync(model, staged, compilerOutputDir, layersJson, onnx, stem, producer, sdk,
+            dumpDir, sample, expected, Request("ort-model"), ct, ssdVariance).ConfigureAwait(false);
+        var writtenAnswer = Path.Combine(written.Run.WorkingDirectory, "ort_model.json");
+        if (File.Exists(writtenAnswer))
+            File.Copy(writtenAnswer, answer, overwrite: true);
+        if (written.Run.Cancelled)
+            return new OrtModelResult(written.Run, written.Value, null, OrtFiles.ProblemText("cancelled"));
+        if (written.Value is { Ok: true } value && File.Exists(onnx))
+            return new OrtModelResult(written.Run, value, onnx, null);
+        return new OrtModelResult(written.Run, written.Value, null, OrtFiles.ProblemText(written.Value?.Reason));
+    }
+
+    /// <summary>
     /// The part behind the cut computed on the PC for every dump folder (one per check picture): the values the board code
     /// has to give for the same NPU outputs. Written to <c>&lt;tailDir&gt;\pc\&lt;picture&gt;\</c>, the answer to
     /// <c>&lt;tailDir&gt;\eval_tail.json</c> when it succeeded.
@@ -393,11 +444,13 @@ public sealed class StepRunner
     public Task<HelperResult<YoloPreparation>> PrepareYoloAsync(string onnxPath, string outputDir, string stem, CancellationToken ct = default) =>
         _session.Helpers.PrepareYoloAsync(onnxPath, outputDir, stem, Request("prepare-yolo"), ct);
 
-    public Task<HelperResult<ModelGraphReport>> AnalyzeGraphAsync(string onnxPath, string? layersJson, int depth = 2, CancellationToken ct = default) =>
-        _session.Helpers.AnalyzeGraphAsync(onnxPath, layersJson, depth, Request("graph-model"), ct);
+    public Task<HelperResult<ModelGraphReport>> AnalyzeGraphAsync(string onnxPath, string? layersJson, int depth = 2, CancellationToken ct = default,
+        IReadOnlyList<string>? badTypes = null) =>
+        _session.Helpers.AnalyzeGraphAsync(onnxPath, layersJson, depth, Request("graph-model"), ct, badTypes);
 
-    public Task<HelperResult<ModelCutReport>> CutModelAsync(string onnxPath, IReadOnlyList<string> nodes, string outputDir, string stem, CancellationToken ct = default) =>
-        _session.Helpers.CutModelAsync(onnxPath, nodes, outputDir, stem, Request("cut-model"), ct);
+    public Task<HelperResult<ModelCutReport>> CutModelAsync(string onnxPath, IReadOnlyList<string> nodes, string outputDir, string stem, CancellationToken ct = default,
+        bool split = false) =>
+        _session.Helpers.CutModelAsync(onnxPath, nodes, outputDir, stem, Request("cut-model"), ct, split);
 
     private Task<ToolRunResult> RunAsync(ToolInvocation invocation, string step, Action<ToolEvent>? onEvent, CancellationToken ct) =>
         _session.Runner.RunAsync(invocation, Request(step), onEvent, ct);

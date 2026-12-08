@@ -49,7 +49,7 @@ internal static class Draw
 /// <summary>
 /// The model as one strip from input to output, on the check card of step 1 (design §5.7): the part the NPU runs,
 /// where the model is cut, the tail the board computes instead, and — as red marks — where the operators sit that the
-/// NPU cannot run.
+/// NPU cannot run. A split model (design §11) shows where the NPU hands over and the rest the board's CPU computes.
 /// </summary>
 public sealed class CheckStrip : FrameworkElement
 {
@@ -64,6 +64,7 @@ public sealed class CheckStrip : FrameworkElement
     private static readonly Brush Secondary = Draw.Brush("#636363");
     private static readonly Brush Primary = Draw.Brush("#3B5998");
     private static readonly Brush Amber = Draw.Brush("#D97706");
+    private static readonly Brush LabelPlate = Draw.Brush("#EBF3F4F6");
     private static readonly Pen CutPen = Draw.Pen("#3B5998", 2, 5, 4);
     private static readonly Pen UndecidedPen = Draw.Pen("#D97706", 2, 5, 4);
     private static readonly Pen CheckPen = Draw.Pen("#18794E", 1.8);
@@ -103,6 +104,8 @@ public sealed class CheckStrip : FrameworkElement
         {
             CheckStripMode.Clean => 0,
             CheckStripMode.Blocked => Math.Min(300, middle * 0.55),
+            // the rest is most of the model; the part the NPU runs keeps room for its words
+            CheckStripMode.Split => Math.Max(middle * 0.35, Math.Min(middle * 0.6, middle - 200)),
             _ => Math.Min(236, middle * 0.45),
         };
         var runRect = new Rect(Cap, Top, middle - tailWidth, BarHeight);
@@ -124,8 +127,33 @@ public sealed class CheckStrip : FrameworkElement
         run.Trimming = TextTrimming.CharacterEllipsis;
         dc.DrawText(run, new Point(runRect.Left + 34, Top + (BarHeight - run.Height) / 2));
 
+        // the rest of a split model: the marks spread over all of it, the words sit on top
+        if (Mode == CheckStripMode.Split && tailWidth > 0)
+        {
+            dc.PushClip(new RectangleGeometry(tailRect));
+            dc.DrawRectangle(Sunken, null, tailRect);
+            var stripe = new Pen(Stripe, 6);
+            for (var x = tailRect.Left - BarHeight; x < tailRect.Right; x += 16)
+                dc.DrawLine(stripe, new Point(x, tailRect.Bottom), new Point(x + BarHeight, tailRect.Top));
+            foreach (var t in Ticks ?? [])
+            {
+                var x = tailRect.Left + 8 + Math.Clamp(t, 0, 1) * (tailRect.Width - 16);
+                dc.DrawRoundedRectangle(Bad, null, new Rect(x - 1.5, Top + 6, 3, BarHeight - 12), 1.5, 1.5);
+            }
+            var rest = Draw.Text(TailText, Draw.SemiBold, 13, Secondary, dpi);
+            rest.MaxLineCount = 1;
+            rest.Trimming = TextTrimming.CharacterEllipsis;
+            rest.MaxTextWidth = Math.Max(20, tailRect.Width - 20);
+            var left = tailRect.Left + Math.Clamp((tailRect.Width - rest.Width) / 2 - 20, 10, 44);
+            // as tall as the marks: a mark under the words is hidden, not cut in two
+            var plate = new Rect(left - 6, Top + 6, rest.Width + 12, BarHeight - 12);
+            dc.DrawRoundedRectangle(LabelPlate, null, plate, 6, 6);
+            dc.DrawText(rest, new Point(left, Top + (BarHeight - rest.Height) / 2));
+            dc.Pop();
+        }
+
         // the tail
-        if (tailWidth > 0)
+        if (tailWidth > 0 && Mode != CheckStripMode.Split)
         {
             var blocked = Mode == CheckStripMode.Blocked;
             dc.PushClip(new RectangleGeometry(tailRect));
@@ -151,13 +179,13 @@ public sealed class CheckStrip : FrameworkElement
         }
         dc.Pop();
 
-        // the cut
-        if (Mode is CheckStripMode.Cut or CheckStripMode.Undecided && CutText.Length > 0)
+        // the cut, or where a split model is handed over (no scissors: nothing is cut away)
+        if (Mode is CheckStripMode.Cut or CheckStripMode.Undecided or CheckStripMode.Split && CutText.Length > 0)
         {
-            var decided = Mode == CheckStripMode.Cut;
+            var decided = Mode != CheckStripMode.Undecided;
             var x = tailRect.Left;
             dc.DrawLine(decided ? CutPen : UndecidedPen, new Point(x, 10), new Point(x, Top + BarHeight + 5));
-            var label = Draw.Text("✂ " + CutText, Draw.SemiBold, 11, Brushes.White, dpi);
+            var label = Draw.Text(Mode == CheckStripMode.Split ? CutText : "✂ " + CutText, Draw.SemiBold, 11, Brushes.White, dpi);
             var pill = new Rect(x - (label.Width + 16) / 2, 0, label.Width + 16, 18);
             dc.DrawRoundedRectangle(decided ? Primary : Amber, null, pill, 9, 9);
             dc.DrawText(label, new Point(pill.Left + 8, pill.Top + (18 - label.Height) / 2));

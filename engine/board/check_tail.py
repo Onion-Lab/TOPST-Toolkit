@@ -67,7 +67,7 @@ def main():
         t = inst.output_tensors[i].contents
         name = t.name.decode()
         found = [p for p in glob.glob(os.path.join(args.dump, "*.oa.bin"))
-                 if os.path.basename(p).startswith(name + "___") or os.path.basename(p) == name + ".oa.bin"]
+                 if os.path.basename(p).startswith(name + "__") or os.path.basename(p) == name + ".oa.bin"]
         if len(found) == 1 and os.path.getsize(found[0]) == t.size:
             ctypes.memmove(ctypes.addressof(out) + t.buf, open(found[0], "rb").read(), t.size)
             loaded += 1

@@ -34,6 +34,10 @@ public static class Korean
     public static string VersionToward(string version) =>
         version + (DigitFinal(version) is { } final ? (final is 0 or LieulFinal ? "로" : "으로") : "(으)로");
 
+    /// <summary>"1.32.0이", "1.32.2가" (7 내보내기: what the connected board has of ONNX Runtime).</summary>
+    public static string VersionSubject(string version) =>
+        version + (DigitFinal(version) is { } final ? (final == 0 ? "가" : "이") : "이(가)");
+
     private const int LieulFinal = 8; // ㄹ among the final consonants of a Hangul syllable
 
     /// <summary>The final consonant (0 = none) of the last digit as it is read; null when the text does not end in a digit.</summary>

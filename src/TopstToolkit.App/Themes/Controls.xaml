@@ -46,6 +46,13 @@
         <Setter Property="BorderBrush" Value="{StaticResource Brush.Brand.Primary}"/>
         <Setter Property="Tag" Value="{StaticResource Brush.Brand.PrimaryHover}"/>
     </Style>
+    <!-- the button of a confirm dialog that takes something away for good (Dialogs\ConfirmCard) -->
+    <Style x:Key="Button.Danger" TargetType="Button" BasedOn="{StaticResource Button.Secondary}">
+        <Setter Property="Foreground" Value="{StaticResource Brush.Text.OnPrimary}"/>
+        <Setter Property="Background" Value="{StaticResource Brush.Status.Danger}"/>
+        <Setter Property="BorderBrush" Value="{StaticResource Brush.Status.Danger}"/>
+        <Setter Property="Tag" Value="{StaticResource Brush.Status.DangerHover}"/>
+    </Style>
     <Style x:Key="Button.Quiet" TargetType="Button" BasedOn="{StaticResource Button.Secondary}">
         <Setter Property="Foreground" Value="{StaticResource Brush.Text.Secondary}"/>
         <Setter Property="Background" Value="Transparent"/>

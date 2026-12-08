@@ -52,6 +52,7 @@
     <SolidColorBrush x:Key="Brush.Status.WarningDot" Color="#D97706"/>
     <SolidColorBrush x:Key="Brush.Status.Danger" Color="#C8312A"/>
     <SolidColorBrush x:Key="Brush.Status.DangerBg" Color="#FDECEA"/>
+    <SolidColorBrush x:Key="Brush.Status.DangerHover" Color="#D4433C"/>
 
     <!-- §4 fonts: shipped inside the app -->
     <FontFamily x:Key="Font.Ui">pack://application:,,,/Assets/Fonts/#Pretendard</FontFamily>

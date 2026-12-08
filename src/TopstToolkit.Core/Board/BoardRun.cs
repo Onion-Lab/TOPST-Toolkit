@@ -14,8 +14,23 @@ namespace TopstToolkit.Core.Board;
 public sealed record BoardBox(double X1, double Y1, double X2, double Y2, int ClassNumber, double Score);
 
 /// <summary>The board's answer for one frame.</summary>
+/// <param name="NpuMs">ms the NPU worked on the frame. With ONNX Runtime: the NPU's operator, measured when the model was loaded.</param>
+/// <param name="PostMs">ms of what turns the outputs into boxes or a class: the runner's post-processing in net.so; with
+/// ONNX Runtime the app's own program (not part of the model).</param>
 public sealed record BoardFrameResult(int Seq, double NpuMs, double PostMs, double WallMs, IReadOnlyList<BoardBox> Boxes, int? ClassId, string? Error)
 {
+    /// <summary>ONNX Runtime: ms of the model's whole run, the NPU and the CPU behind it. Null for the runner.</summary>
+    public double? RunMs { get; init; }
+
+    /// <summary>ONNX Runtime: ms the CPU computed behind the NPU (the run less the NPU's operator). Null for the runner, and when the board could not tell the two apart.</summary>
+    public double? CpuMs { get; init; }
+
+    /// <summary>
+    /// ms from the picture to the model's result, the number the screen calls the inference time: the runner's NPU run
+    /// and its post-processing; ONNX Runtime's whole run.
+    /// </summary>
+    public double ModelMs => RunMs ?? NpuMs + PostMs;
+
     public static BoardFrameResult? Parse(string line)
     {
         if (string.IsNullOrWhiteSpace(line))
@@ -29,9 +44,13 @@ public sealed record BoardFrameResult(int Seq, double NpuMs, double PostMs, doub
             foreach (var o in objs.EnumerateArray())
                 boxes.Add(new BoardBox(o[0].GetDouble(), o[1].GetDouble(), o[2].GetDouble(), o[3].GetDouble(), o[4].GetInt32(), o[5].GetDouble()));
         double Get(string name) => root.TryGetProperty(name, out var p) ? p.GetDouble() : 0;
+        double? Maybe(string name) => root.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.Number ? p.GetDouble() : null;
         return new BoardFrameResult(seqProp.GetInt32(), Get("ms"), Get("post"), Get("wall"), boxes,
             root.TryGetProperty("cls", out var cls) ? cls.GetInt32() : null,
-            root.TryGetProperty("error", out var error) ? error.GetString() : null);
+            root.TryGetProperty("error", out var error) ? error.GetString() : null)
+        {
+            RunMs = Maybe("run"), CpuMs = Maybe("cpu"),
+        };
     }
 }
 
@@ -199,8 +218,9 @@ public sealed class FrameSource : IAsyncDisposable
 }
 
 /// <summary>
-/// One network loaded on one NPU of the board (<c>topst-runner serve</c>) for as long as the session lasts: frames go
-/// in over the SSH connection, one result line comes back per frame.
+/// One network loaded on one NPU of the board for as long as the session lasts: frames go in over the SSH connection,
+/// one result line comes back per frame. Started by the app's runner (<c>topst-runner serve</c>), or with ONNX Runtime
+/// by the app's program for it (<see cref="BoardOrtRun"/>), which speaks the same protocol.
 /// </summary>
 public sealed class BoardRunSession : IAsyncDisposable
 {
@@ -221,9 +241,31 @@ public sealed class BoardRunSession : IAsyncDisposable
     public string Type { get; private set; } = "";
     public int Npu { get; private set; }
 
-    public static async Task<BoardRunSession> StartAsync(SshClient ssh, string modelDir, int npu, CancellationToken ct = default)
+    /// <summary>The version of ONNX Runtime that runs the model ("1.32.0"); null when the app's runner does.</summary>
+    public string? Runtime { get; private set; }
+
+    /// <summary>
+    /// ONNX Runtime: ms the NPU's operator took in one run, measured with ONNX Runtime's profiler while the model was
+    /// loaded; null when the board could not measure it (every frame then has only its whole time).
+    /// </summary>
+    public double? NpuOperatorMs { get; private set; }
+
+    /// <summary>ONNX Runtime: how the program reads the outputs ("yolo-v8", "ssd", "largest"); null when it cannot, or for the runner.</summary>
+    public string? Decode { get; private set; }
+
+    /// <summary>Starts the app's runner with a model folder.</summary>
+    public static Task<BoardRunSession> StartAsync(SshClient ssh, string modelDir, int npu, CancellationToken ct = default) =>
+        StartAsync(ssh.Start($"{BoardAgent.RunnerPath} serve --model {SshClient.Quote(modelDir)} --npu {npu}"), onnxRuntime: false, ct);
+
+    /// <summary>
+    /// Starts a model with ONNX Runtime. The program has to be in the board's /tmp already
+    /// (<see cref="BoardOrtInstaller.PrepareRunAsync"/>).
+    /// </summary>
+    public static Task<BoardRunSession> StartAsync(SshClient ssh, BoardOrtRun run, int npu, CancellationToken ct = default) =>
+        StartAsync(ssh.Start(run.Command(npu)), onnxRuntime: true, ct);
+
+    private static async Task<BoardRunSession> StartAsync(Process process, bool onnxRuntime, CancellationToken ct)
     {
-        var process = ssh.Start($"{BoardAgent.RunnerPath} serve --model {SshClient.Quote(modelDir)} --npu {npu}");
         var session = new BoardRunSession(process);
         try
         {
@@ -233,16 +275,22 @@ public sealed class BoardRunSession : IAsyncDisposable
                 var text = await session._stderr.ConfigureAwait(false);
                 await process.WaitForExitAsync(ct).ConfigureAwait(false);
                 throw process.ExitCode == 255 ? SshClient.Classify(text)
-                    : new BoardException(BoardFailure.Command, "보드에서 모델을 올리지 못했어요", text.Trim());
+                    : new BoardException(BoardFailure.Command, onnxRuntime ? "보드에서 ONNX Runtime으로 모델을 올리지 못했어요" : "보드에서 모델을 올리지 못했어요", text.Trim());
             }
             using var doc = JsonDocument.Parse(line);
             var root = doc.RootElement;
             if (root.TryGetProperty("error", out var error))
-                throw new BoardException(BoardFailure.Command, ReadyError(root.TryGetProperty("stage", out var s) ? s.GetString() : null), error.GetString());
+                throw new BoardException(BoardFailure.Command, ReadyError(root.TryGetProperty("stage", out var s) ? s.GetString() : null, onnxRuntime), error.GetString());
             session.Width = root.GetProperty("w").GetInt32();
             session.Height = root.GetProperty("h").GetInt32();
             session.Type = root.GetProperty("type").GetString() ?? "";
             session.Npu = root.GetProperty("npu").GetInt32();
+            if (onnxRuntime)
+            {
+                session.Runtime = root.TryGetProperty("runtime", out var runtime) ? runtime.GetString() ?? "" : "";
+                session.NpuOperatorMs = root.TryGetProperty("npuMs", out var ms) && ms.ValueKind == JsonValueKind.Number ? ms.GetDouble() : null;
+                session.Decode = root.TryGetProperty("decode", out var decode) ? decode.GetString() : null;
+            }
             return session;
         }
         catch
@@ -252,13 +300,20 @@ public sealed class BoardRunSession : IAsyncDisposable
         }
     }
 
-    private static string ReadyError(string? stage) => stage switch
+    /// <summary>What went wrong before the first frame, from the stage the board names (the runner's words, and the program's for ONNX Runtime).</summary>
+    public static string ReadyError(string? stage, bool onnxRuntime = false) => (stage, onnxRuntime) switch
     {
-        "files" => "보드에 모델 파일이 없어요",
-        "library" => "보드에 NPU 라이브러리가 없어요",
-        "npu" => "보드의 NPU를 열지 못했어요. 다른 프로그램이 쓰고 있을 수 있어요",
-        "load" => "보드에서 모델을 올리지 못했어요",
-        "buffer" => "보드의 NPU용 메모리가 모자라요",
+        ("files", _) => "보드에 모델 파일이 없어요",
+        ("library", _) => "보드에 NPU 라이브러리가 없어요",
+        ("runtime", _) => "보드에서 ONNX Runtime을 시작하지 못했어요. 유틸리티 탭에서 다시 설치해 주세요",
+        ("provider", _) => "보드의 ONNX Runtime이 NPU를 쓰지 못해요. 유틸리티 탭에서 다시 설치해 주세요",
+        ("npu", true) => "ONNX Runtime이 이 모델을 NPU로 돌리지 못했어요",
+        ("npu", _) => "보드의 NPU를 열지 못했어요. 다른 프로그램이 쓰고 있을 수 있어요",
+        ("load", true) => "보드에서 ONNX Runtime으로 모델을 올리지 못했어요. NPU를 다른 프로그램이 쓰고 있을 수 있어요",
+        ("load", _) => "보드에서 모델을 올리지 못했어요",
+        ("input", _) => "이 모델은 사진을 넣어 돌릴 수 없어요",
+        ("buffer", _) => "보드의 NPU용 메모리가 모자라요",
+        ("run", _) => "보드에서 모델을 돌리지 못했어요",
         _ => "보드에서 실행하지 못했어요",
     };
 
@@ -323,17 +378,33 @@ public sealed class BoardRunSession : IAsyncDisposable
 public sealed record BoardRunFrame(FrameInfo Info, byte[] Preview, BoardFrameResult Result, IReadOnlyList<BoardBox> Boxes);
 
 /// <summary>Numbers of a whole run.</summary>
-public sealed record BoardRunSummary(int Frames, double AverageNpuMs, double FramesPerSecond, TimeSpan Elapsed, int Width, int Height, string Type);
+public sealed record BoardRunSummary(int Frames, double AverageNpuMs, double FramesPerSecond, TimeSpan Elapsed, int Width, int Height, string Type)
+{
+    /// <summary>The average of <see cref="BoardFrameResult.ModelMs"/>: the inference time the screen shows.</summary>
+    public double AverageModelMs { get; init; }
+
+    /// <summary>The version of ONNX Runtime that ran the model; null for the app's runner.</summary>
+    public string? Runtime { get; init; }
+
+    /// <summary>ONNX Runtime: how its program read the outputs; null when it could not (times only), or for the runner.</summary>
+    public string? Decode { get; init; }
+}
 
 /// <summary>Runs pictures or a video through a model on the board: prepare on the PC, two frames in flight, results back.</summary>
 public sealed class BoardRunner(SshClient ssh, EngineLayout layout)
 {
     /// <param name="video">A video file; null when <paramref name="images"/> are given.</param>
     /// <param name="every">Video: send every n-th frame.</param>
+    /// <param name="ort">Run the model with ONNX Runtime instead of the app's runner (its program has to be on the board).</param>
+    /// <param name="onReady">Called once the model is loaded on the board, before the first frame: what the session says of itself.</param>
     public async Task<BoardRunSummary> RunAsync(string modelDir, int npu, bool letterbox, IReadOnlyList<string>? images, string? video, int every,
-        Action<BoardRunFrame> onFrame, Action<VideoInfo>? onVideo = null, CancellationToken ct = default)
+        Action<BoardRunFrame> onFrame, Action<VideoInfo>? onVideo = null, CancellationToken ct = default, BoardOrtRun? ort = null,
+        Action<BoardRunSession>? onReady = null)
     {
-        await using var session = await BoardRunSession.StartAsync(ssh, modelDir, npu, ct).ConfigureAwait(false);
+        await using var session = ort is null
+            ? await BoardRunSession.StartAsync(ssh, modelDir, npu, ct).ConfigureAwait(false)
+            : await BoardRunSession.StartAsync(ssh, ort, npu, ct).ConfigureAwait(false);
+        onReady?.Invoke(session);
         await using var source = video is null
             ? FrameSource.Images(layout, images ?? [], session.Width, session.Height, letterbox)
             : FrameSource.Video(layout, video, session.Width, session.Height, letterbox, every, previewSize: 960);
@@ -341,6 +412,7 @@ public sealed class BoardRunner(SshClient ssh, EngineLayout layout)
         var pending = Channel.CreateBounded<FrameRecord>(new BoundedChannelOptions(2) { FullMode = BoundedChannelFullMode.Wait });
         var frames = 0;
         var npuMs = 0.0;
+        var modelMs = 0.0;
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var send = Task.Run(async () =>
@@ -377,6 +449,7 @@ public sealed class BoardRunner(SshClient ssh, EngineLayout layout)
                     ?? throw new BoardException(BoardFailure.Command, "보드의 실행기가 도중에 멈췄어요");
                 frames++;
                 npuMs += result.NpuMs;
+                modelMs += result.ModelMs;
                 onFrame(new BoardRunFrame(record.Info, record.Preview, result, result.Boxes.Select(record.Info.ToOriginal).ToList()));
             }
             await send.ConfigureAwait(false);
@@ -389,7 +462,10 @@ public sealed class BoardRunner(SshClient ssh, EngineLayout layout)
         }
         watch.Stop();
         return new BoardRunSummary(frames, frames == 0 ? 0 : npuMs / frames, frames / Math.Max(watch.Elapsed.TotalSeconds, 1e-6),
-            watch.Elapsed, session.Width, session.Height, session.Type);
+            watch.Elapsed, session.Width, session.Height, session.Type)
+        {
+            AverageModelMs = frames == 0 ? 0 : modelMs / frames, Runtime = session.Runtime, Decode = session.Decode,
+        };
     }
 }
 
@@ -407,20 +483,35 @@ public static class BoardVideoOutput
         }
     }
 
-    public static void WriteCsv(string path, IEnumerable<BoardRunFrame> frames, Func<int, string> nameOf)
+    /// <summary>
+    /// The table of a video's run. Frames ONNX Runtime ran get two more columns: the CPU's time behind the NPU and the
+    /// model's whole run (<see cref="TimeColumns"/>).
+    /// </summary>
+    public static void WriteCsv(string path, IReadOnlyCollection<BoardRunFrame> frames, Func<int, string> nameOf)
     {
         using var writer = new StreamWriter(path, false, new UTF8Encoding(true));
-        writer.WriteLine("frame,seconds,class,name,score,x1,y1,x2,y2,npu_ms");
+        var whole = frames.Any(f => f.Result.RunMs is not null);
+        writer.WriteLine("frame,seconds,class,name,score,x1,y1,x2,y2," + TimeHeader(whole));
         foreach (var f in frames)
         {
             var at = f.Info.Seconds.ToString("0.000", CultureInfo.InvariantCulture);
-            var ms = f.Result.NpuMs.ToString("0.000", CultureInfo.InvariantCulture);
+            var ms = TimeColumns(f.Result, whole);
             if (f.Boxes.Count == 0)
                 writer.WriteLine($"{f.Info.Index},{at},,,,,,,,{ms}");
             foreach (var b in f.Boxes)
                 writer.WriteLine(string.Join(',', f.Info.Index, at, b.ClassNumber, Csv(nameOf(b.ClassNumber)),
                     b.Score.ToString("0.0000", CultureInfo.InvariantCulture), F(b.X1), F(b.Y1), F(b.X2), F(b.Y2), ms));
         }
+    }
+
+    /// <summary>The time columns of a results table: <c>npu_ms</c>, and for a run with ONNX Runtime also <c>cpu_ms</c> and <c>run_ms</c>.</summary>
+    public static string TimeHeader(bool whole) => whole ? "npu_ms,cpu_ms,run_ms" : "npu_ms";
+
+    /// <summary>A frame's values for <see cref="TimeHeader"/>; a value the board did not give stays empty.</summary>
+    public static string TimeColumns(BoardFrameResult result, bool whole)
+    {
+        static string N(double? value) => value?.ToString("0.000", CultureInfo.InvariantCulture) ?? "";
+        return whole ? $"{N(result.NpuMs)},{N(result.CpuMs)},{N(result.RunMs)}" : N(result.NpuMs);
     }
 
     private static string F(double v) => v.ToString("0.0", CultureInfo.InvariantCulture);

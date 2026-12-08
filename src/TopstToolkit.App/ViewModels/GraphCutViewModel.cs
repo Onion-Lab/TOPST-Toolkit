@@ -59,7 +59,25 @@ public partial class GraphCutViewModel : ObservableObject, IPageViewModel
     [ObservableProperty] private CutEffect? _effect;
     [ObservableProperty] private int? _picked;
     /// <summary>No cut helps this model: the graph only explains.</summary>
-    [ObservableProperty] private bool _locked;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowOtherModel), nameof(ShowCutLegend))]
+    private bool _locked;
+
+    /// <summary>
+    /// A split model (design §11): the app chose where the NPU hands over and ONNX Runtime runs the rest; the page shows
+    /// that and changes nothing.
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PageTitle), nameof(ShowOtherModel), nameof(ShowCutLegend), nameof(CutLegend), nameof(ZoneLegend), nameof(WhyTitle))]
+    private bool _isSplit;
+
+    public string PageTitle => IsSplit ? "나뉘는 곳" : "자를 곳";
+    /// <summary>"다른 모델 가져오기" is the way forward only for a model nothing helps.</summary>
+    public bool ShowOtherModel => Locked && !IsSplit;
+    public bool ShowCutLegend => !Locked || IsSplit;
+    public string CutLegend => IsSplit ? "나뉘는 곳" : "자르는 곳 (새 출력)";
+    public string ZoneLegend => IsSplit ? "CPU가 계산 (ONNX Runtime)" : "잘라낸 구간";
+    public string WhyTitle => IsSplit ? "왜 나눠서 실행하나요" : "왜 자를 수 없나요";
 
     [ObservableProperty] private string _chipText = "";
     [ObservableProperty] private ChipKind _chipKind = ChipKind.Muted;
@@ -135,7 +153,8 @@ public partial class GraphCutViewModel : ObservableObject, IPageViewModel
             }
             _graph = new CutGraph(report);
             Layout = GraphLayout.Compute(report);
-            Locked = report.Verdict == "blocked";
+            IsSplit = report.Verdict == "split";
+            Locked = report.Verdict is "blocked" or "split";
             _cut.Clear();
             foreach (var id in _graph.IdsOf(_project.Model?.Cut?.Nodes ?? []))
                 _cut.Add(id);
@@ -255,7 +274,11 @@ public partial class GraphCutViewModel : ObservableObject, IPageViewModel
             _shell.NavigateTo("model"); // nothing changed
             return;
         }
-        if (_project.Headline.IsBuilt && !_services.Dialogs.Confirm("자를 곳 바꾸기", "자를 곳을 바꾸면 지금까지의 빌드 결과는 쓸 수 없게 됩니다. 계속할까요?"))
+        if (_project.Headline.IsBuilt && !_services.Dialogs.Confirm(new ConfirmRequest("자를 곳을 바꿀까요?", "지금까지의 빌드 결과는 쓸 수 없게 돼요. 바꾼 뒤 다시 빌드해 주세요.")
+            {
+                ConfirmText = "바꾸기",
+                Glyph = IconGlyph.Warning,
+            }))
             return;
 
         IsBusy = true;
@@ -292,9 +315,14 @@ public partial class GraphCutViewModel : ObservableObject, IPageViewModel
         if (_graph is null)
             return;
         var report = _graph.Report;
-        var effect = _graph.Evaluate(_cut);
+        var effect = IsSplit ? _graph.EvaluateSplit(_cut) : _graph.Evaluate(_cut);
         Effect = effect;
         var model = _project.Model;
+        if (IsSplit)
+        {
+            RefreshSplit(report, effect, model);
+            return;
+        }
         var applied = _graph.IdsOf(model?.Cut?.Nodes ?? []).ToHashSet();
         var changed = !applied.SetEquals(_cut);
         var proposal = report.Proposal;
@@ -436,6 +464,67 @@ public partial class GraphCutViewModel : ObservableObject, IPageViewModel
 
         // going back to the model as it came in is a choice too, when nothing has to be cut
         CanApply = !Locked && !IsBusy && (usable || (_cut.Count == 0 && badTotal == 0 && applied.Count > 0));
+    }
+
+    /// <summary>
+    /// A split model: where the NPU hands over (the app's choice), what runs where, and why the model is split. Nothing
+    /// to choose or apply.
+    /// </summary>
+    private void RefreshSplit(ModelGraphReport report, CutEffect effect, ProjectModel? model)
+    {
+        var facts = model?.Check?.Split;
+        var badTotal = report.Bad.Count;
+        Hint = "앞부분은 NPU가, 나머지는 보드의 CPU가 계산합니다";
+        (ChipText, ChipKind) = ("앱이 나눈 곳", ChipKind.Info);
+        BannerTitle = "이 모델은 나눠서 실행해요.";
+        BannerText = "NPU가 실행하지 못하는 연산이 모델 중간에 있어요. 앞부분은 NPU가, 나머지는 ONNX Runtime이 보드의 CPU로 모델의 원래 계산 그대로 합니다. 나뉘는 곳은 앱이 정했어요.";
+
+        TotalText = $"{report.Ops:N0}개";
+        (KeptLabel, KeptText, KeptKind) = ("NPU가 실행", $"{facts?.NpuOps ?? effect.KeptOps:N0}개", ChipKind.Ok);
+        (AwayLabel, AwayText, AwayKind) = ("CPU가 계산", $"{facts?.CpuOps ?? effect.AwayOps:N0}개", ChipKind.Warn);
+
+        Bads.Clear();
+        foreach (var node in _graph!.Nodes.Where(n => n.State == "bad"))
+            Bads.Add(new GraphBadRow(node.Id, node.Op, LayerReasons.Brief(node.LayerType ?? node.Op, node.Why ?? ""), "", false, Picked == node.Id,
+                node.Name + " — 누르면 그래프에서 보여 줍니다"));
+        HasBads = Bads.Count > 0;
+        BadCountText = $"{badTotal}개";
+        (BadChipText, BadChipKind) = ("CPU가 계산", ChipKind.Warn);
+
+        Cuts.Clear();
+        HasCuts = false;
+        (CutCountText, SuggestText, CanSuggest) = ("", "", false);
+
+        WhyNot.Clear();
+        var middle = facts?.Blocking.Where(g => g.Middle).ToList() ?? [];
+        WhyNot.Add(middle.Count > 0
+            ? $"실행하지 못하는 연산({string.Join(", ", middle.Select(g => $"{g.Op} {g.Count}곳"))})이 모델 중간에 있어요."
+            : "실행하지 못하는 연산이 모델 중간에 있어요.");
+        if (facts?.CpuHasLearned != false)
+            WhyNot.Add("그 뒤에 학습된 층이 이어져서 잘라 버릴 수 없어요. NPU는 막힌 곳 뒤를 이어받지 못합니다.");
+        WhyNot.Add($"그래서 앞부분은 NPU가 계산해 {facts?.Handovers ?? _cut.Count}곳에서 넘기고, 나머지는 ONNX Runtime이 보드의 CPU로 계산합니다. 출력은 원래 모델과 같아요.");
+
+        HasVerdict = false;
+        (VerdictTitle, VerdictBody, VerdictNote) = ("", "", "");
+        (ZoneKind, ZoneTitle, ZoneBody) = (ChipKind.Muted, "CPU가 계산 · ONNX Runtime", "모델의 원래 계산 그대로 보드의 CPU가 합니다.");
+
+        if (Picked is { } picked && _graph.Find(picked) is { } chosen && chosen.State != "ok")
+        {
+            var bad = chosen.State == "bad";
+            PopKind = bad ? ChipKind.Bad : ChipKind.Warn;
+            PopTitle = chosen.Op + (bad ? " · 실행 못 함" : " · 앞이 막힘");
+            PopName = chosen.Name;
+            var why = bad ? LayerReasons.Explain(chosen.LayerType ?? chosen.Op, chosen.Why ?? "")
+                : "연산 자체는 지원되지만, 앞쪽에 실행하지 못하는 연산이 있어 NPU로 갈 수 없습니다.";
+            if (why.Length > 0 && why[^1] != '.')
+                why += ".";
+            PopBody = why + " 보드의 CPU가 ONNX Runtime으로 계산합니다.";
+        }
+        else
+        {
+            (PopTitle, PopName, PopBody) = ("", "", "");
+        }
+        CanApply = false;
     }
 
     partial void OnIsBusyChanged(bool value) => Refresh();

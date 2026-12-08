@@ -54,6 +54,92 @@ public partial class BoardConnection : ObservableObject
     /// <summary>The status lines of the last 15 minutes and what the app ran then (the graphs of 보드 › 상태).</summary>
     public BoardHistory History { get; } = new();
 
+    private BoardUtilityCatalog? _ortCatalog;
+    private Task _ortRead = Task.CompletedTask;
+    private SshClient? _ortReadOn;
+
+    /// <summary>
+    /// What the connected board has of ONNX Runtime; null until the board was asked on this connection. 보드 › 실행
+    /// ("실행 방법"), 보드 › 유틸리티 and 7 내보내기 look here, so the board is asked once and the three agree.
+    /// </summary>
+    public BoardOrtState? Ort { get; private set; }
+
+    /// <summary>
+    /// Raised on the UI thread when <see cref="Ort"/> changed: the board answered, 보드 › 유틸리티 installed or removed
+    /// ONNX Runtime, or the connection ended (then nothing is known again).
+    /// </summary>
+    public event EventHandler? OrtChanged;
+
+    /// <summary>
+    /// What the app can put on a board (engine\board\utilities.json) when that list has ONNX Runtime; null without the
+    /// file. Looked for again while it was not found (the engine may be installed while the app runs).
+    /// </summary>
+    public BoardUtilityCatalog? OrtCatalog => _ortCatalog ??= LoadOrtCatalog();
+
+    private static BoardUtilityCatalog? LoadOrtCatalog()
+    {
+        var helpers = EngineLayout.FindHelpersDir() ?? EngineLayout.FindHelpersDir(AppContext.BaseDirectory);
+        try
+        {
+            return helpers is not null && File.Exists(BoardUtilityCatalog.PathIn(helpers))
+                && BoardUtilityCatalog.Load(BoardUtilityCatalog.PathIn(helpers)) is { OnnxRuntime: not null } catalog ? catalog : null;
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or System.Text.Json.JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>What a page learned from the board (보드 › 유틸리티 read, installed or removed it; a run asked before it started).</summary>
+    public void SetOrt(BoardOrtState? state)
+    {
+        if (state is null || !IsConnected)
+            return;
+        Ort = state;
+        OrtChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>
+    /// Asks the board what it has of ONNX Runtime, once per connection (one short connection that only reads; nothing
+    /// is started). Not while the app runs something on the board. A failed read leaves it unknown: the next page that
+    /// wants to know asks again. Completes when the answer is in; who asks while a question to this board is on its way
+    /// waits for that one.
+    /// </summary>
+    public Task ReadOrtAsync()
+    {
+        if (!IsConnected || Ssh is not { } ssh)
+            return Task.CompletedTask;
+        if (!_ortRead.IsCompleted && ReferenceEquals(_ortReadOn, ssh))
+            return _ortRead;
+        if (Ort is not null || IsRunning || OrtCatalog is not { } catalog)
+            return Task.CompletedTask;
+        _ortReadOn = ssh;
+        return _ortRead = AskAsync();
+
+        async Task AskAsync()
+        {
+            try
+            {
+                var state = await new BoardOrtInstaller(ssh, catalog).ReadAsync();
+                // what a page learned meanwhile (it read, installed or removed) is newer than this answer
+                if (IsConnected && ReferenceEquals(Ssh, ssh) && Ort is null)
+                    SetOrt(state);
+            }
+            catch (BoardException)
+            {
+                // unknown stays unknown
+            }
+        }
+    }
+
+    private void ForgetOrt()
+    {
+        if (Ort is null)
+            return;
+        Ort = null;
+        OrtChanged?.Invoke(this, EventArgs.Empty);
+    }
+
     /// <summary>The runner that comes with the app: engine\board\topst-runner (built from topst_runner.c).</summary>
     public static string? RunnerFile()
     {
@@ -134,6 +220,7 @@ public partial class BoardConnection : ObservableObject
         _monitor = null;
         IsConnected = false;
         IsRunning = false;
+        ForgetOrt();
         History.EndSpan(DateTimeOffset.Now);
         if (monitor is not null)
             await monitor.DisposeAsync();
@@ -176,6 +263,7 @@ public partial class BoardConnection : ObservableObject
         _monitor = null;
         IsConnected = false;
         IsRunning = false;
+        ForgetOrt();
         History.EndSpan(DateTimeOffset.Now);
         LostText = error.Message;
         _ = source.DisposeAsync();

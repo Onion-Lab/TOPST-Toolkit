@@ -12,19 +12,24 @@ namespace TopstToolkit.App.ViewModels;
 /// <summary>One line of the recent-projects list.</summary>
 public sealed class ProjectRow
 {
-    public ProjectRow(ProjectFile file, DateTimeOffset now)
+    public ProjectRow(ProjectFile file, DateTimeOffset now, ProjectStore? store = null)
     {
         File = file;
         Name = file.Name;
         ModelFile = file.Model is not null ? ShellViewModel.ModelTitle(file) : "모델 없음";
-        Kind = PresetCatalog.DescribeKind(file.Task, file.Preset);
+        Kind = store is null ? PresetCatalog.DescribeKind(file.Task, file.Preset) : ModelBoxes.KindText(store, file);
         (StatusText, StatusKind) = file.Headline switch
         {
             { IsBuilt: true, NeedsRebuild: true } => ("다시 필요", ChipKind.Warn),
             { IsBuilt: true } => ("빌드 완료", ChipKind.Ok),
             _ => ("준비 중", ChipKind.Muted),
         };
-        PerfText = file.Headline.InferenceTimeMs is { } ms ? ms.ToString("0.0", CultureInfo.InvariantCulture) + " ms" : "—";
+        // a project that runs with ONNX Runtime has no estimated time (the user's decision of 2026-12-08): the column says
+        // which way instead, and its tooltip why
+        PerfMuted = file.Headline.IsBuilt && RunWayTimes.NotEstimated(file);
+        PerfText = PerfMuted ? RunWays.Name(RunWays.Ort)
+            : file.Headline.InferenceTimeMs is { } ms ? ms.ToString("0.0", CultureInfo.InvariantCulture) + " ms" : "—";
+        PerfTip = PerfMuted ? RunWayTimes.NoEstimate : null;
         UpdatedText = Friendly(file.UpdatedAt, now);
     }
 
@@ -35,6 +40,8 @@ public sealed class ProjectRow
     public string StatusText { get; }
     public ChipKind StatusKind { get; }
     public string PerfText { get; }
+    public bool PerfMuted { get; }
+    public string? PerfTip { get; }
     public string UpdatedText { get; }
 
     /// <summary>"오늘 23:07", "어제 18:22", "11월 18일", "2025년 3월 2일".</summary>
@@ -126,7 +133,7 @@ public partial class HomeViewModel : ObservableObject
         Recent.Clear();
         var now = DateTimeOffset.Now;
         foreach (var project in _services.Projects.List())
-            Recent.Add(new ProjectRow(project, now));
+            Recent.Add(new ProjectRow(project, now, _services.Projects));
         HasProjects = Recent.Count > 0;
     }
 
@@ -227,7 +234,7 @@ public partial class HomeViewModel : ObservableObject
             Notice = "작업 중인 프로젝트는 지울 수 없어요.";
             return;
         }
-        if (!_services.Dialogs.Confirm("프로젝트 삭제", $"\"{row.Name}\" 프로젝트와 그 안의 빌드 결과를 모두 지웁니다. 되돌릴 수 없어요. 지울까요?"))
+        if (!_services.Dialogs.Confirm(DeleteQuestion(row, isOpen)))
             return;
         if (isOpen)
             _shell.CloseProject();
@@ -240,5 +247,46 @@ public partial class HomeViewModel : ObservableObject
             Notice = "지우지 못했어요. 폴더 안의 파일을 다른 프로그램이 쓰고 있는지 확인해 주세요.";
         }
         Refresh();
+    }
+
+    /// <summary>
+    /// The question before a project goes: what is deleted (its folder: the copy of the model, the settings, the build
+    /// results) and what stays (the model file it came from, what was exported, what was put on a board).
+    /// </summary>
+    private ConfirmRequest DeleteQuestion(ProjectRow row, bool isOpen)
+    {
+        var bytes = FolderBytes(_services.Projects.FoldersOf(row.File).Root);
+        var stays = new List<string>();
+        if (row.File.Model is not null)
+            stays.Add("원래 모델 파일");
+        if (row.File.Headline.ExportedAt is not null)
+            stays.Add("내보낸 파일");
+        stays.Add("보드에 올린 모델");
+        return new ConfirmRequest($"‘{row.Name}’ 프로젝트를 지울까요?",
+            (isOpen ? "지금 열려 있는 프로젝트예요. 지우면 닫혀요. " : "") + "지운 프로젝트는 되살릴 수 없어요.")
+        {
+            ConfirmText = "지우기",
+            Danger = true,
+            Facts =
+            [
+                new ConfirmFact("지워요", "모델 사본 · 설정 · 빌드 결과" + (bytes > 0 ? " · " + TopstToolkit.Core.Components.ComponentSteps.Size(bytes) : "")),
+                new ConfirmFact("그대로예요", string.Join(" · ", stays), row.File.Model?.Source ?? ""),
+            ],
+        };
+    }
+
+    /// <summary>What a project's folder holds; 0 when it cannot be read (a project not saved yet has none).</summary>
+    private static long FolderBytes(string folder)
+    {
+        try
+        {
+            return new System.IO.DirectoryInfo(folder)
+                .EnumerateFiles("*", new System.IO.EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true })
+                .Sum(f => f.Length);
+        }
+        catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return 0;
+        }
     }
 }

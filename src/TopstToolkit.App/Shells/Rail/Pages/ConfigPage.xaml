@@ -37,7 +37,7 @@
                     <!-- what the model does -->
                     <TextBlock Text="작업 종류" Style="{StaticResource Text.Field}"/>
                     <UniformGrid Columns="3" Margin="-6,0,-6,0">
-                        <RadioButton Style="{StaticResource Choice}" GroupName="task" IsChecked="{Binding IsClass}" Margin="6,0">
+                        <RadioButton Style="{StaticResource Choice}" GroupName="task" IsChecked="{Binding IsClass}" Margin="6,0" IsEnabled="{Binding CanChangeKind}">
                             <DockPanel>
                                 <c:Icon DockPanel.Dock="Left" Glyph="Tag" FontSize="18" VerticalAlignment="Top" Margin="0,2,10,0"/>
                                 <StackPanel>
@@ -46,7 +46,7 @@
                                 </StackPanel>
                             </DockPanel>
                         </RadioButton>
-                        <RadioButton Style="{StaticResource Choice}" GroupName="task" IsChecked="{Binding IsObj}" Margin="6,0">
+                        <RadioButton Style="{StaticResource Choice}" GroupName="task" IsChecked="{Binding IsObj}" Margin="6,0" IsEnabled="{Binding CanChangeKind}">
                             <DockPanel>
                                 <c:Icon DockPanel.Dock="Left" Glyph="Scan" FontSize="18" VerticalAlignment="Top" Margin="0,2,10,0"/>
                                 <StackPanel>
@@ -65,6 +65,7 @@
                             </DockPanel>
                         </RadioButton>
                     </UniformGrid>
+                    <TextBlock Text="{Binding KindNote}" Style="{StaticResource Text.Help}" Visibility="{Binding KindNote, Converter={StaticResource VisibleWhen}}"/>
 
                     <Grid Margin="0,16,0,0">
                         <Grid.ColumnDefinitions>

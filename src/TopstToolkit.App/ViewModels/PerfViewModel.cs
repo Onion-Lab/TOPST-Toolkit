@@ -23,7 +23,8 @@ public sealed record BarRow(string Name, string Hint, string ValueText, double F
 
 /// <summary>
 /// Step 6 "성능": the estimated inference time on the board, the memory the board has to set aside and where the
-/// work goes. Every number is an estimate from the toolkit, never a measurement (decision D4). Layout-independent.
+/// work goes. Every number is an estimate from the toolkit, never a measurement (decision D4). A project that runs with
+/// ONNX Runtime gets no time (<see cref="NoTime"/>). Layout-independent.
 /// </summary>
 public partial class PerfViewModel : ObservableObject, IPageViewModel
 {
@@ -47,6 +48,17 @@ public partial class PerfViewModel : ObservableObject, IPageViewModel
 
     [ObservableProperty] private bool _hasData;
     [ObservableProperty] private bool _isStale;
+
+    /// <summary>
+    /// The project runs with ONNX Runtime: no time and no FPS, the night card says it cannot be estimated, and the page shows
+    /// the NPU part's memory and work only (the user's decision of 2026-12-08, <see cref="RunWayTimes.NoEstimate"/>).
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PageNote))]
+    private bool _noTime;
+
+    /// <summary>The line of the page before a build.</summary>
+    [ObservableProperty] private string _emptyText = "";
     [ObservableProperty] private string _timeText = "";
     [ObservableProperty] private string _fpsText = "";
     [ObservableProperty] private string _totalMemoryText = "";
@@ -76,9 +88,16 @@ public partial class PerfViewModel : ObservableObject, IPageViewModel
         _ => "툴킷에 들어 있는 예제 클럭으로 계산한 시간이에요. 보드의 실제 클럭에 따라 달라질 수 있어서, 정확한 시간은 보드에서 재야 합니다.",
     };
     /// <summary>The line at the top right of the page.</summary>
-    public string PageNote => Basis == EstimateBasis.BoardCorrected
-        ? "보드에서 잰 값으로 맞춘 추정이에요 — 이 모델을 직접 잰 값은 아니에요"
+    public string PageNote => NoTime ? "NPU가 맡는 부분의 메모리와 계산량이에요"
+        : Basis == EstimateBasis.BoardCorrected ? "보드에서 잰 값으로 맞춘 추정이에요 — 이 모델을 직접 잰 값은 아니에요"
         : "툴킷이 계산한 값입니다 — 보드에서 잰 값이 아닙니다";
+
+    /// <summary>How the estimate of a build was made (the chip here, and the line under the number on 5 결과).</summary>
+    public static EstimateBasis BasisOf(ProjectFile project, PerfResult perf, BoardTimeEstimate? estimate)
+    {
+        var boardClocks = PerfClocks.PresetOf(project.Options.Perf.ClockPreset) == PerfClocks.BoardPreset && perf.Aclk is not 666;
+        return boardClocks && estimate is not null ? EstimateBasis.BoardCorrected : boardClocks ? EstimateBasis.BoardClocks : EstimateBasis.Example;
+    }
 
     /// <summary>"…모델 47개를 직접 재서 맞춘 계산이고, 평균 오차는 약 3%예요…": the numbers of the coefficients the engine carries.</summary>
     private string CorrectedNote()
@@ -127,6 +146,9 @@ public partial class PerfViewModel : ObservableObject, IPageViewModel
         Clocks.Clear();
         Network.Clear();
         IsStale = _project.Headline is { IsBuilt: true, NeedsRebuild: true };
+        EmptyText = RunWayTimes.NotEstimated(_project)
+            ? "4 빌드를 끝내면 NPU가 맡는 부분의 메모리와 계산량을 보여 드립니다."
+            : "4 빌드를 끝내면 보드에서의 추정 추론 시간과 메모리를 보여 드립니다.";
         var paths = BuildPaths.For(_services.Projects, _project);
         var perf = paths is null ? null : PerfResult.ParseFile(paths.PerfJson);
         HasData = _project.Headline.IsBuilt && perf is not null;
@@ -135,6 +157,7 @@ public partial class PerfViewModel : ObservableObject, IPageViewModel
 
         var estimate = BoardTimeEstimate.ParseFile(paths.BoardTimeJson);
         var ms = estimate?.EstimateMs ?? perf.InferenceTimeMs;
+        NoTime = RunWayTimes.NotEstimated(_project);
         TimeText = ms.ToString("0.0", Inv);
         FpsText = $"약 {1000 / ms:0} FPS";
 
@@ -143,8 +166,8 @@ public partial class PerfViewModel : ObservableObject, IPageViewModel
         if (perf.Pclk is { } pclk) Clocks.Add(new FactRow("주변 장치 (PCLK)", $"{pclk:0} MHz"));
         if (perf.CpuClk is { } cpu) Clocks.Add(new FactRow("CPU", $"{cpu:0} MHz"));
         if (perf.DramUtilization is { } dram) Clocks.Add(new FactRow("메모리 대역 사용률", $"{dram * 100:0}%"));
-        var boardClocks = PerfClocks.PresetOf(_project.Options.Perf.ClockPreset) == PerfClocks.BoardPreset && perf.Aclk is not 666;
-        Basis = boardClocks && estimate is not null ? EstimateBasis.BoardCorrected : boardClocks ? EstimateBasis.BoardClocks : EstimateBasis.Example;
+        Basis = BasisOf(_project, perf, estimate);
+        var boardClocks = Basis != EstimateBasis.Example;
         ClocksText = (boardClocks ? "계산에 쓴 보드 클럭\n" : "계산에 쓴 예제 값\n") + string.Join("\n", Clocks.Select(c => $"{c.Label}: {c.Value}"))
             + (estimate is { } e ? "\n\n" + CorrectionText(e) : "");
 
@@ -223,6 +246,14 @@ public partial class PerfViewModel : ObservableObject, IPageViewModel
 
     [RelayCommand]
     private void GoToBuild() => _shell.NavigateTo("build");
+
+    /// <summary>"보드에서 재 보기": 보드 › 실행, where a run of the model tells its real time (ONNX Runtime has no estimate).</summary>
+    [RelayCommand]
+    private void OpenBoardRun()
+    {
+        _shell.NavigateTo("board");
+        (_shell.CurrentPage as BoardViewModel)?.ShowRunTab();
+    }
 
     [RelayCommand]
     private void GoToExport() => _shell.NavigateTo("export");

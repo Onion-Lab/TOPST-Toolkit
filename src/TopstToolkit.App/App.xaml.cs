@@ -81,9 +81,17 @@ public partial class App : Application
         if (shotsAt >= 0 && shotsAt + 1 < e.Args.Length)
         {
             string? Arg(string name) => Array.IndexOf(e.Args, name) is var at and >= 0 && at + 1 < e.Args.Length ? e.Args[at + 1] : null;
+            // a capture has no main window: a window it only builds and closes (the confirm dialog's check) must not end it
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
             var exitCode = await ScreenCapture.RunAsync(e.Args[shotsAt + 1], demo: e.Args.Contains("--demo"), Arg("--run"), Arg("--force-output"), Arg("--prefix"), Arg("--project"), Arg("--check"),
                 components: e.Args.Contains("--components"), zooModel: Arg("--zoo"), board: Arg("--board"), boardVideo: Arg("--board-video"),
-                intro: Arg("--intro"), update: Arg("--update"), boardUtilities: Arg("--board-utilities"), install: e.Args.Contains("--install"), remove: e.Args.Contains("--remove"));
+                intro: Arg("--intro"), update: Arg("--update"), boardUtilities: Arg("--board-utilities"), install: e.Args.Contains("--install"), remove: e.Args.Contains("--remove"),
+                boardLibraries: Arg("--board-libraries"), librarySearch: Arg("--search"), libraryPut: Arg("--put"), libraryBuild: Arg("--build-source"),
+                libraryRebuild: e.Args.Contains("--rebuild"), installOrt: e.Args.Contains("--install-ort"), removeOrt: e.Args.Contains("--remove-ort"),
+                expectRoot: Arg("--expect-root"), boardOrt: e.Args.Contains("--board-ort"), boardStop: Arg("--board-stop"),
+                boardExport: e.Args.Contains("--board-export"), boardSend: Arg("--board-send"), lateSplit: Arg("--late-split"),
+                cancelOrtAfter: double.TryParse(Arg("--cancel-ort"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var cancelAfter) ? cancelAfter : null,
+                cancelPythonAfter: double.TryParse(Arg("--cancel-python"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var cancelPython) ? cancelPython : null);
             Shutdown(exitCode);
             return;
         }

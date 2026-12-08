@@ -122,22 +122,55 @@ public partial class BuildViewModel : ObservableObject, IPageViewModel
         _services = services;
         _shell = shell;
         _project = project;
-        Stages =
-        [
-            new(BuildStage.Compatibility, "호환성 검사", "NPU에서 실행할 수 있는지 확인"),
-            new(BuildStage.Convert, "변환 · 캘리브레이션", "사진으로 값의 범위 재기"),
-            new(BuildStage.Quantize, "양자화", "FP32 → INT8"),
-            new(BuildStage.Compile, "컴파일", "NPU 명령으로 바꾸기"),
-            new(BuildStage.BoardLibrary, "보드 라이브러리", "net.so 만들기"),
-            new(BuildStage.Simulate, "PC 추론", "결과 확인용 사진으로 실행"),
-            new(BuildStage.Perf, "성능 추정", "보드에서의 추론 시간"),
-        ];
+        Stages = new(CardsFor(project.Model));
         _clock = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, (_, _) => Tick(), Dispatcher.CurrentDispatcher);
         _clock.Stop();
         OnShown();
     }
 
     public ObservableCollection<StageCardViewModel> Stages { get; }
+
+    private static readonly (BuildStage Stage, string Name, string Idle)[] AllStages =
+    [
+        (BuildStage.Compatibility, "호환성 검사", "NPU에서 실행할 수 있는지 확인"),
+        (BuildStage.Convert, "변환 · 캘리브레이션", "사진으로 값의 범위 재기"),
+        (BuildStage.Quantize, "양자화", "FP32 → INT8"),
+        (BuildStage.Compile, "컴파일", "NPU 명령으로 바꾸기"),
+        (BuildStage.BoardLibrary, "보드 라이브러리", "net.so 만들기"),
+        (BuildStage.Simulate, "PC 추론", "결과 확인용 사진으로 실행"),
+        (BuildStage.OrtModel, "ONNX Runtime용 모델", "NPU 부분과 나머지를 한 파일로"),
+        (BuildStage.Perf, "성능 추정", "보드에서의 추론 시간"),
+    ];
+
+    /// <summary>
+    /// The stages this project's build goes through (design §11): the ONNX Runtime model file only when the project runs that
+    /// way, and no board library for a model that runs only with ONNX Runtime. With ONNX Runtime the perf stage promises
+    /// no time (the user's decision of 2026-12-08, <see cref="RunWayTimes.NoEstimate"/>).
+    /// </summary>
+    private static IEnumerable<StageCardViewModel> CardsFor(ProjectModel? model) =>
+        AllStages.Where(s => s.Stage switch
+            {
+                BuildStage.OrtModel => RunWays.Of(model) == RunWays.Ort,
+                BuildStage.BoardLibrary => model is null || !RunWays.IsSplit(model),
+                _ => true,
+            })
+            .Select(s => s.Stage == BuildStage.Perf && RunWayTimes.NotEstimated(model)
+                ? new StageCardViewModel(s.Stage, RunWayTimes.PerfStageName, RunWayTimes.PerfStageIdle)
+                : new StageCardViewModel(s.Stage, s.Name, s.Idle));
+
+    /// <summary>Puts the cards in line with the way the project runs now (it can change on 1 모델). True when they changed.</summary>
+    private bool SyncStages()
+    {
+        var wanted = CardsFor(_project.Model).ToList();
+        if (wanted.Select(c => c.Stage).SequenceEqual(Stages.Select(c => c.Stage)))
+            return false;
+        Stages.Clear();
+        foreach (var card in wanted)
+            Stages.Add(card);
+        OnPropertyChanged(nameof(BoardToolsMissing));
+        return true;
+    }
+
     public ObservableCollection<LayerProblem> IncompatibleLayers { get; } = [];
     public ObservableCollection<CutCandidate> CutCandidates { get; } = [];
 
@@ -174,7 +207,7 @@ public partial class BuildViewModel : ObservableObject, IPageViewModel
     public bool CanBuild => !IsRunning && !_shell.IsBusy && _services.Engine is not null && _project.Model is not null;
     public string BuildButtonText => _project.Headline.IsBuilt ? "다시 빌드" : "빌드 시작";
     public bool EngineMissing => _services.Engine is null;
-    public bool BoardToolsMissing => !_services.BoardToolsInstalled;
+    public bool BoardToolsMissing => !_services.BoardToolsInstalled && Stages.Any(s => s.Stage == BuildStage.BoardLibrary);
 
     /// <summary>The last build's outcome, for the result and performance pages.</summary>
     public BuildOutcome? LastOutcome { get; private set; }
@@ -187,7 +220,8 @@ public partial class BuildViewModel : ObservableObject, IPageViewModel
         ThIouText = _project.Options.Compile.ThIou.ToString("0.00", CultureInfo.InvariantCulture);
         _loadingThresholds = false;
         ThresholdError = "";
-        if (!IsRunning && LastOutcome is null)
+        // a new list of stages starts from what project.json remembers, like a page opened for the first time
+        if (!IsRunning && (SyncStages() || LastOutcome is null))
             ShowLastBuild();
         OnPropertyChanged(nameof(CanBuild));
         OnPropertyChanged(nameof(BuildButtonText));
@@ -266,7 +300,8 @@ public partial class BuildViewModel : ObservableObject, IPageViewModel
 
     private void Apply(BuildUpdate u)
     {
-        var card = Stages.First(s => s.Stage == u.Stage);
+        if (Stages.FirstOrDefault(s => s.Stage == u.Stage) is not { } card)
+            return;
         card.Apply(u);
         if (u.PeakMemoryBytes is { } peak)
             MemoryText = (peak / 1073741824.0).ToString("0.0", CultureInfo.InvariantCulture) + " GB";
@@ -446,7 +481,8 @@ public partial class BuildViewModel : ObservableObject, IPageViewModel
         var stepNames = new Dictionary<BuildStage, string>
         {
             [BuildStage.Compatibility] = "convert", [BuildStage.Convert] = "convert", [BuildStage.Quantize] = "quantize", [BuildStage.Compile] = "compile",
-            [BuildStage.BoardLibrary] = "netso", [BuildStage.Simulate] = "simulate", [BuildStage.Perf] = "perf",
+            [BuildStage.BoardLibrary] = "netso", [BuildStage.Simulate] = "simulate", [BuildStage.OrtModel] = ProjectBuilder.OrtStep,
+            [BuildStage.Perf] = "perf",
         };
         foreach (var card in Stages)
         {
@@ -461,10 +497,12 @@ public partial class BuildViewModel : ObservableObject, IPageViewModel
                     $"레이어 {record.Facts.GetValueOrDefault("total")}개 모두 NPU에서 실행됩니다",
                 BuildStage.Compatibility => $"레이어 {record.Facts.GetValueOrDefault("compatible")} / {record.Facts.GetValueOrDefault("total")}개 호환",
                 BuildStage.Convert => $"사진 {record.Facts.GetValueOrDefault("images")}장으로 값의 범위를 쟀습니다",
+                BuildStage.Perf when RunWayTimes.NotEstimated(_project) => RunWayTimes.PerfStageDone,
                 BuildStage.Perf when _project.Headline.InferenceTimeMs is { } ms => ms.ToString("0.0", CultureInfo.InvariantCulture) + " ms",
                 // the app's own code went into net.so, or the part behind the cut could not (design §5.8): say so when
                 // the project is opened again
                 BuildStage.BoardLibrary when ProjectBuilder.BoardStageSuffix(record.Facts) is { Length: > 0 } suffix => "net.so" + suffix,
+                BuildStage.OrtModel when record.Outputs.FirstOrDefault() is { } ortModel => ProjectBuilder.OrtText(_services.Projects.ToAbsolute(_project, ortModel)),
                 _ => card.IdleText,
             };
         }

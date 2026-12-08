@@ -116,6 +116,33 @@ public sealed class CutGraph
         return new CutEffect(states, kept, away, dropped, badLeft, cut.Any(gone.Contains));
     }
 
+    /// <summary>
+    /// The NPU part of a split model (check outcome "split", design §11): the chosen operators hand their results over and
+    /// may lie behind one another. What their results need stays on the NPU; everything else, the model's outputs
+    /// included, runs on the board's CPU with ONNX Runtime (<see cref="CutState.Gone"/>).
+    /// </summary>
+    public CutEffect EvaluateSplit(IReadOnlyCollection<int> handover)
+    {
+        var states = new Dictionary<int, CutState>(_byId.Count);
+        var needed = Reach(handover, _parents);
+        int kept = Report.Graph.FoldOps, away = Report.Graph.FarOps, badLeft = 0;
+        foreach (var node in Nodes)
+        {
+            var state = handover.Contains(node.Id) ? CutState.Cut : needed.Contains(node.Id) ? CutState.Keep : CutState.Gone;
+            states[node.Id] = state;
+            if (state == CutState.Gone)
+            {
+                away++;
+            }
+            else
+            {
+                kept++;
+                if (node.State == "bad") badLeft++;
+            }
+        }
+        return new CutEffect(states, kept, away, 0, badLeft, false);
+    }
+
     private static HashSet<int> Reach(IEnumerable<int> start, Dictionary<int, List<int>> links)
     {
         var seen = new HashSet<int>();

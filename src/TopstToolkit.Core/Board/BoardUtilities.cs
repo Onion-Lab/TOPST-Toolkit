@@ -45,12 +45,24 @@ public sealed class BoardUtilityCatalog
     /// <summary>The app's own folder on the board; nothing outside it but the command links in <c>/usr/bin</c>.</summary>
     [JsonPropertyName("root")] public string Root { get; init; } = "/opt/topst-toolkit";
     [JsonPropertyName("utilities")] public List<BoardUtilitySpec> Utilities { get; init; } = [];
+    /// <summary>ONNX Runtime with the NPU execution provider, for the app's Python (null in a catalog without it).</summary>
+    [JsonPropertyName("onnxRuntime")] public BoardOrtSpec? OnnxRuntime { get; init; }
 
     public BoardUtilitySpec Get(string id) =>
         Utilities.FirstOrDefault(u => u.Id == id) ?? throw new KeyNotFoundException($"no board utility '{id}'");
 
     /// <summary><c>/opt/topst-toolkit/python</c>.</summary>
     public string FolderOf(BoardUtilitySpec utility) => Root.TrimEnd('/') + "/" + utility.Folder;
+
+    /// <summary><c>/opt/topst-toolkit/ort</c>.</summary>
+    public string FolderOf(BoardOrtSpec ort) => Root.TrimEnd('/') + "/" + ort.Folder;
+
+    /// <summary>
+    /// The NPU execution provider's library on the board, which a program registers with ONNX Runtime:
+    /// <c>/opt/topst-toolkit/ort/telechips_ndolphin_ep/libtelechips_ndolphin_ep.so</c>. Null in a catalog without ONNX Runtime.
+    /// </summary>
+    [JsonIgnore]
+    public string? OrtLibraryPath => OnnxRuntime is { } ort ? FolderOf(ort) + "/" + BoardOrtPackage.Name + "/" + BoardOrtPackage.LibraryName : null;
 
     /// <summary>The catalog next to the helper scripts: <c>engine\board\utilities.json</c>.</summary>
     public static string PathIn(string helpersDir) =>
@@ -72,6 +84,15 @@ public sealed class BoardUtilityCatalog
                 || u.Program.Split('/').Contains("..") || u.Commands.Length == 0 || !u.Commands.All(c => Name.IsMatch(c) && !c.StartsWith('.'))
                 || !Regex.IsMatch(u.Download.Sha256, "^[0-9a-fA-F]{64}$") || !u.Download.Url.StartsWith("https://", StringComparison.Ordinal))
                 throw new InvalidDataException($"board utility '{u.Id}' is not well formed");
+        }
+        if (catalog.OnnxRuntime is { } ort)
+        {
+            // it goes into the Python of a utility of this catalog, into a folder of its own, from wheels with plain names
+            if (!Name.IsMatch(ort.Folder) || ort.Folder.StartsWith('.') || !Regex.IsMatch(ort.Version, "^[0-9]+([.][0-9]+)+$")
+                || catalog.Utilities.All(u => u.Id != ort.Python) || catalog.Utilities.Any(u => u.Folder == ort.Folder)
+                || ort.Downloads.Count == 0 || !ort.Downloads.All(BoardOrtSpec.IsWheel)
+                || ort.Downloads.Select(d => d.FileName).Distinct(StringComparer.Ordinal).Count() != ort.Downloads.Count)
+                throw new InvalidDataException("the board's ONNX Runtime is not well formed");
         }
         return catalog;
     }
@@ -97,9 +118,12 @@ public sealed record BoardUtilityState
     public string? Command(BoardUtilitySpec utility) =>
         utility.Commands.Reverse().FirstOrDefault(c => Commands.Contains(c));
 
-    /// <summary>The command it will get: <c>python3</c> unless the board has a <c>python3</c> of its own.</summary>
-    public string PlannedCommand(BoardUtilitySpec utility) =>
-        utility.Commands.Reverse().FirstOrDefault(c => !BoardCommands.ContainsKey(c)) ?? utility.Commands[0];
+    /// <summary>
+    /// The command it will get: <c>python3</c> unless the board has a <c>python3</c> of its own. None where the board
+    /// has every one of its names: the app leaves them alone (<see cref="BoardUtilityInstaller.PlaceScript"/>).
+    /// </summary>
+    public string? PlannedCommand(BoardUtilitySpec utility) =>
+        utility.Commands.Reverse().FirstOrDefault(c => !BoardCommands.ContainsKey(c));
 
     /// <summary>Parses what <see cref="BoardUtilityInstaller.ReadScript"/> prints.</summary>
     public static BoardUtilityState Parse(string text)

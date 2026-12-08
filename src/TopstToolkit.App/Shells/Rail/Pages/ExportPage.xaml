@@ -4,11 +4,34 @@
              xmlns:c="clr-namespace:TopstToolkit.App.Controls"
              xmlns:vm="clr-namespace:TopstToolkit.App.ViewModels">
     <!-- Step 7 "내보내기" in layout A. DataContext: ExportViewModel. -->
+    <UserControl.Resources>
+        <!-- 보드 폴더 · ONNX Runtime over the commands -->
+        <Style x:Key="Export.SegSmall" TargetType="RadioButton" BasedOn="{StaticResource Seg}">
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="Padding" Value="12,0"/>
+            <Setter Property="FontSize" Value="12.5"/>
+        </Style>
+        <Style x:Key="Export.WayName" TargetType="TextBlock" BasedOn="{StaticResource Text.Base}">
+            <Setter Property="FontSize" Value="14"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="LineHeight" Value="20"/>
+            <Setter Property="Foreground" Value="{StaticResource Brush.Text.Heading}"/>
+        </Style>
+        <Style x:Key="Export.WayText" TargetType="TextBlock" BasedOn="{StaticResource Text.Base}">
+            <Setter Property="FontSize" Value="13"/><Setter Property="LineHeight" Value="20"/>
+            <Setter Property="Foreground" Value="{StaticResource Brush.Text.Secondary}"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Margin" Value="0,3,0,0"/>
+        </Style>
+        <Style x:Key="Export.WayGets" TargetType="TextBlock" BasedOn="{StaticResource Text.Caption}">
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Margin" Value="0,3,0,0"/>
+        </Style>
+    </UserControl.Resources>
+
     <DockPanel Margin="32,22,32,20">
         <DockPanel DockPanel.Dock="Top" LastChildFill="False" Margin="0,0,0,16">
             <TextBlock DockPanel.Dock="Left" Text="7 내보내기" Style="{StaticResource Page.Title}"/>
             <c:Chip DockPanel.Dock="Left" Text="내보냄" Kind="Ok" Margin="10,0,0,0" Visibility="{Binding HasResult, Converter={StaticResource VisibleWhen}}"/>
-            <TextBlock DockPanel.Dock="Right" Text="보드에 복사할 폴더와 안내 문서를 만듭니다" Style="{StaticResource Page.Note}"/>
+            <TextBlock DockPanel.Dock="Right" Text="보드에서 쓸 파일과 안내 문서를 만듭니다" Style="{StaticResource Page.Note}"/>
         </DockPanel>
 
         <Grid>
@@ -18,123 +41,296 @@
                 <ColumnDefinition Width="312"/>
             </Grid.ColumnDefinitions>
 
-            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False" Margin="-3,-3,-13,0" Padding="3,3,13,0">
-                <StackPanel>
-                    <Border Style="{StaticResource Callout.Warning}" Margin="0,0,0,16" Visibility="{Binding Problem, Converter={StaticResource VisibleWhen}}">
-                        <DockPanel LastChildFill="False">
-                            <c:Icon DockPanel.Dock="Left" Glyph="Warning" FontSize="16" Foreground="{StaticResource Brush.Status.Warning}" Margin="0,0,10,0"/>
-                            <TextBlock DockPanel.Dock="Left" Text="{Binding Problem}" Style="{StaticResource Callout.Text}" VerticalAlignment="Center"/>
-                            <Button DockPanel.Dock="Right" Style="{StaticResource Button.Link}" Content="4 빌드로 가기 →" Command="{Binding GoToBuildCommand}" VerticalAlignment="Center"/>
-                        </DockPanel>
-                    </Border>
-
-                    <TextBlock Text="내보낼 위치" Style="{StaticResource Text.Field}"/>
-                    <Border Height="36" BorderBrush="{StaticResource Brush.Border.Default}" BorderThickness="1" CornerRadius="8" Background="White">
-                        <DockPanel Margin="12,0,4,0" LastChildFill="True">
-                            <c:Icon DockPanel.Dock="Left" Glyph="Folder" FontSize="14" Foreground="{StaticResource Brush.Text.Muted}" Margin="0,0,8,0"/>
-                            <Button DockPanel.Dock="Right" Style="{StaticResource Button.Quiet.Small}" Content="바꾸기" Command="{Binding PickDestinationCommand}" VerticalAlignment="Center"/>
-                            <TextBlock Text="{Binding Destination}" Style="{StaticResource Text.Mono}" VerticalAlignment="Center" ToolTip="{Binding Destination}"/>
-                        </DockPanel>
-                    </Border>
-                    <TextBlock Text="이 안에 프로젝트 이름으로 폴더를 만듭니다. 한글이나 공백이 있는 위치도 괜찮습니다." Style="{StaticResource Text.Help}"/>
-
-                    <TextBlock Text="들어가는 것" Style="{StaticResource Text.Field}" Margin="0,16,0,6"/>
-                    <Border Style="{StaticResource Card}" Padding="16,10">
-                        <StackPanel>
-                            <ItemsControl ItemsSource="{Binding Contents}" Focusable="False">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate DataType="{x:Type vm:FactRow}">
-                                        <Grid Margin="0,4">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="208"/>
-                                                <ColumnDefinition Width="*"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock Text="{Binding Label}" Style="{StaticResource Text.Mono}" xml:space="preserve"/>
-                                            <TextBlock Grid.Column="1" Text="{Binding Value}" Style="{StaticResource Text.Secondary}" FontSize="13" LineHeight="19"/>
-                                        </Grid>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
-                            <Border Style="{StaticResource Divider}" Margin="0,8"/>
-                            <CheckBox Style="{StaticResource Check}" IsChecked="{Binding IncludeRuntime}" Margin="0,4">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="runtime\" Style="{StaticResource Text.Mono}" Width="184"/>
-                                    <TextBlock Text="net.so의 C 소스 (직접 다시 빌드할 때)" Style="{StaticResource Text.Secondary}" FontSize="13" LineHeight="19"/>
-                                </StackPanel>
-                            </CheckBox>
-                            <CheckBox Style="{StaticResource Check}" IsChecked="{Binding IncludeProject}" Margin="0,4">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="project.json" Style="{StaticResource Text.Mono}" Width="184"/>
-                                    <TextBlock Text="이 결과를 다시 만들 수 있는 설정" Style="{StaticResource Text.Secondary}" FontSize="13" LineHeight="19"/>
-                                </StackPanel>
-                            </CheckBox>
-                            <CheckBox Style="{StaticResource Check}" IsChecked="{Binding MakeZip}" Margin="0,4">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text=".zip" Style="{StaticResource Text.Mono}" Width="184"/>
-                                    <TextBlock Text="폴더와 함께 압축 파일도 만들기" Style="{StaticResource Text.Secondary}" FontSize="13" LineHeight="19"/>
-                                </StackPanel>
-                            </CheckBox>
-                        </StackPanel>
-                    </Border>
-
-                    <DockPanel LastChildFill="False" Margin="0,16,0,0">
+            <DockPanel>
+                <!-- the button stays in sight whatever is picked above it -->
+                <Border DockPanel.Dock="Bottom" BorderBrush="{StaticResource Brush.Border.Default}" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,12,0,0">
+                    <DockPanel LastChildFill="False">
                         <Button DockPanel.Dock="Left" Style="{StaticResource Button.Primary}" Command="{Binding ExportCommand}" IsEnabled="{Binding CanExport}">
                             <StackPanel Orientation="Horizontal">
                                 <c:Icon Glyph="Package" FontSize="14"/>
                                 <TextBlock Text="내보내기" Margin="7,0,0,0" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
-                        <TextBlock DockPanel.Dock="Left" Text="파일을 복사하는 중입니다" Style="{StaticResource Text.Secondary}" Margin="12,0,0,0" VerticalAlignment="Center"
+                        <TextBlock DockPanel.Dock="Left" Text="{Binding WaysText}" Style="{StaticResource Text.Caption}" Margin="12,0,0,0" VerticalAlignment="Center"
+                                   Visibility="{Binding IsBusy, Converter={StaticResource VisibleWhen}, ConverterParameter=invert}"/>
+                        <TextBlock DockPanel.Dock="Left" Text="{Binding BusyText}" Style="{StaticResource Text.Secondary}" FontSize="13" Margin="12,0,0,0" VerticalAlignment="Center"
                                    Visibility="{Binding IsBusy, Converter={StaticResource VisibleWhen}}"/>
                     </DockPanel>
+                </Border>
 
-                    <Border Style="{StaticResource Callout.Danger}" Margin="0,12,0,0" Visibility="{Binding Error, Converter={StaticResource VisibleWhen}}">
-                        <TextBlock Text="{Binding Error}" Style="{StaticResource Callout.Text}"/>
-                    </Border>
-
-                    <!-- done -->
-                    <Border Style="{StaticResource Card}" Margin="0,16,0,0" Visibility="{Binding HasResult, Converter={StaticResource VisibleWhen}}">
-                        <StackPanel>
-                            <DockPanel LastChildFill="False" Margin="0,0,0,6">
-                                <TextBlock DockPanel.Dock="Left" Text="내보냈습니다" Style="{StaticResource Text.Subtitle}"/>
-                                <TextBlock DockPanel.Dock="Right" Text="{Binding ResultSummary}" Style="{StaticResource Text.Caption}" VerticalAlignment="Center"/>
+                <ScrollViewer x:Name="Scroller" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False" Margin="-3,-3,-13,0" Padding="3,3,13,0">
+                    <StackPanel x:Name="ScrollContent">
+                        <Border Style="{StaticResource Callout.Warning}" Margin="0,0,0,16" Visibility="{Binding Problem, Converter={StaticResource VisibleWhen}}">
+                            <DockPanel LastChildFill="False">
+                                <c:Icon DockPanel.Dock="Left" Glyph="Warning" FontSize="16" Foreground="{StaticResource Brush.Status.Warning}" Margin="0,0,10,0"/>
+                                <TextBlock DockPanel.Dock="Left" Text="{Binding Problem}" Style="{StaticResource Callout.Text}" VerticalAlignment="Center"/>
+                                <Button DockPanel.Dock="Right" Style="{StaticResource Button.Link}" Content="4 빌드로 가기 →" Command="{Binding GoToBuildCommand}" VerticalAlignment="Center"/>
                             </DockPanel>
-                            <TextBlock Text="{Binding ResultPath}" Style="{StaticResource Text.Mono}" ToolTip="{Binding ResultPath}" Margin="0,0,0,8"/>
-                            <ItemsControl ItemsSource="{Binding ResultFacts}" ItemTemplate="{StaticResource Part.Fact}" Focusable="False"/>
-                            <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
-                                <Button Style="{StaticResource Button.Secondary}" Content="폴더 열기" Command="{Binding OpenFolderCommand}"/>
-                                <Button Style="{StaticResource Button.Secondary}" Content="README 열기" Command="{Binding OpenReadmeCommand}" Margin="8,0,0,0"/>
+                        </Border>
+
+                        <!-- how the model is used on the board: one or both (design §11 "ONNX Runtime으로 쓰기") -->
+                        <DockPanel LastChildFill="False" Margin="0,0,0,6">
+                            <TextBlock DockPanel.Dock="Left" Text="보드에서 쓰는 방법" Style="{StaticResource Text.Label}"/>
+                            <TextBlock DockPanel.Dock="Left" Text="{Binding WaysCaption}" Style="{StaticResource Text.Caption}" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                        </DockPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="12"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <CheckBox Style="{StaticResource Choice.Check}" IsChecked="{Binding WithBoardFolder}" IsEnabled="{Binding CanPickBoardFolder}">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="보드 폴더" Style="{StaticResource Export.WayName}"/>
+                                        <!-- a model that runs only with ONNX Runtime has none (mockup-run-way ⑤) -->
+                                        <c:Chip Text="이 모델은 없어요" Kind="Bad" Margin="8,0,0,0" VerticalAlignment="Center"
+                                                Visibility="{Binding CanPickBoardFolder, Converter={StaticResource VisibleWhen}, ConverterParameter=invert}"/>
+                                    </StackPanel>
+                                    <TextBlock Text="tcnnapp이나 내 C 프로그램으로 실행해요." Style="{StaticResource Export.WayText}"
+                                               Visibility="{Binding CanPickBoardFolder, Converter={StaticResource VisibleWhen}}"/>
+                                    <TextBlock Style="{StaticResource Export.WayGets}" Visibility="{Binding CanPickBoardFolder, Converter={StaticResource VisibleWhen}}">
+                                        <Run Text="{Binding BoardFolderText, Mode=OneWay}" FontFamily="{StaticResource Font.Mono}" Foreground="{StaticResource Brush.Text.Secondary}"/><Run Text=" · 보드에 설치할 것 없음"/>
+                                    </TextBlock>
+                                    <TextBlock Text="{Binding BoardFolderUnavailable}" Style="{StaticResource Export.WayText}"
+                                               Visibility="{Binding BoardFolderUnavailable, Converter={StaticResource VisibleWhen}}"/>
+                                </StackPanel>
+                            </CheckBox>
+                            <CheckBox Grid.Column="2" Style="{StaticResource Choice.Check}" IsChecked="{Binding WithOrtModel}" IsEnabled="{Binding CanPickOrt}">
+                                <StackPanel>
+                                    <TextBlock Text="ONNX Runtime용 모델" Style="{StaticResource Export.WayName}"/>
+                                    <TextBlock Text="내 파이썬 프로그램에서 ONNX Runtime으로 실행해요." Style="{StaticResource Export.WayText}"/>
+                                    <TextBlock Style="{StaticResource Export.WayGets}">
+                                        <Run Text="{Binding OrtModelName, Mode=OneWay}" FontFamily="{StaticResource Font.Mono}" Foreground="{StaticResource Brush.Text.Secondary}"/><Run Text=" · 보드에 ONNX Runtime 필요"/>
+                                    </TextBlock>
+                                </StackPanel>
+                            </CheckBox>
+                        </Grid>
+                        <TextBlock Text="{Binding OrtUnavailable}" Style="{StaticResource Text.Help}" Visibility="{Binding OrtUnavailable, Converter={StaticResource VisibleWhen}}"/>
+
+                        <TextBlock Text="내보낼 위치" Style="{StaticResource Text.Field}" Margin="0,16,0,6"/>
+                        <Border Height="36" BorderBrush="{StaticResource Brush.Border.Default}" BorderThickness="1" CornerRadius="8" Background="White">
+                            <DockPanel Margin="12,0,4,0" LastChildFill="True">
+                                <c:Icon DockPanel.Dock="Left" Glyph="Folder" FontSize="14" Foreground="{StaticResource Brush.Text.Muted}" Margin="0,0,8,0"/>
+                                <Button DockPanel.Dock="Right" Style="{StaticResource Button.Quiet.Small}" Content="바꾸기" Command="{Binding PickDestinationCommand}" VerticalAlignment="Center"/>
+                                <TextBlock Text="{Binding Destination}" Style="{StaticResource Text.Mono}" VerticalAlignment="Center" ToolTip="{Binding Destination}"/>
+                            </DockPanel>
+                        </Border>
+                        <TextBlock Text="이 안에 프로젝트 이름으로 폴더를 만듭니다. 한글이나 공백이 있는 위치도 괜찮습니다." Style="{StaticResource Text.Help}"/>
+
+                        <TextBlock Text="들어가는 것" Style="{StaticResource Text.Field}" Margin="0,16,0,6"/>
+                        <Border Style="{StaticResource Card}" Padding="16,10">
+                            <StackPanel>
+                                <ItemsControl ItemsSource="{Binding Contents}" Focusable="False">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate DataType="{x:Type vm:FactRow}">
+                                            <Grid Margin="0,4">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="208"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="{Binding Label}" Style="{StaticResource Text.Mono}" xml:space="preserve"/>
+                                                <TextBlock Grid.Column="1" Text="{Binding Value}" Style="{StaticResource Text.Secondary}" FontSize="13" LineHeight="19" TextWrapping="Wrap"/>
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                                <Border Style="{StaticResource Divider}" Margin="0,8"/>
+                                <CheckBox Style="{StaticResource Check}" IsChecked="{Binding IncludeRuntime}" Margin="0,4"
+                                          Visibility="{Binding WithBoardFolder, Converter={StaticResource VisibleWhen}}">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="runtime\" Style="{StaticResource Text.Mono}" Width="184"/>
+                                        <TextBlock Text="net.so의 C 소스 (직접 다시 빌드할 때)" Style="{StaticResource Text.Secondary}" FontSize="13" LineHeight="19"/>
+                                    </StackPanel>
+                                </CheckBox>
+                                <CheckBox Style="{StaticResource Check}" IsChecked="{Binding IncludeProject}" Margin="0,4">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="project.json" Style="{StaticResource Text.Mono}" Width="184"/>
+                                        <TextBlock Text="이 결과를 다시 만들 수 있는 설정" Style="{StaticResource Text.Secondary}" FontSize="13" LineHeight="19"/>
+                                    </StackPanel>
+                                </CheckBox>
+                                <CheckBox Style="{StaticResource Check}" IsChecked="{Binding MakeZip}" Margin="0,4">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text=".zip" Style="{StaticResource Text.Mono}" Width="184"/>
+                                        <TextBlock Text="폴더와 함께 압축 파일도 만들기" Style="{StaticResource Text.Secondary}" FontSize="13" LineHeight="19"/>
+                                    </StackPanel>
+                                </CheckBox>
                             </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource Callout.Danger}" Margin="0,12,0,0" Visibility="{Binding Error, Converter={StaticResource VisibleWhen}}">
+                            <TextBlock Text="{Binding Error}" Style="{StaticResource Callout.Text}"/>
+                        </Border>
+
+                        <!-- done -->
+                        <Border x:Name="ResultCard" Style="{StaticResource Card}" Margin="0,16,0,0" Visibility="{Binding HasResult, Converter={StaticResource VisibleWhen}}">
+                            <StackPanel>
+                                <DockPanel LastChildFill="False" Margin="0,0,0,6">
+                                    <TextBlock DockPanel.Dock="Left" Text="내보냈습니다" Style="{StaticResource Text.Subtitle}"/>
+                                    <TextBlock DockPanel.Dock="Right" Text="{Binding ResultSummary}" Style="{StaticResource Text.Caption}" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock Text="{Binding ResultPath}" Style="{StaticResource Text.Mono}" ToolTip="{Binding ResultPath}" Margin="0,0,0,8"/>
+                                <ItemsControl ItemsSource="{Binding ResultFacts}" ItemTemplate="{StaticResource Part.Fact}" Focusable="False"/>
+                                <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                    <Button Style="{StaticResource Button.Secondary}" Content="폴더 열기" Command="{Binding OpenFolderCommand}"/>
+                                    <Button Style="{StaticResource Button.Secondary}" Content="README 열기" Command="{Binding OpenReadmeCommand}" Margin="8,0,0,0"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- done, with the model for ONNX Runtime: what a program of the user needs to know -->
+                        <Border Style="{StaticResource Card}" Margin="0,12,0,0" Visibility="{Binding HasOrtResult, Converter={StaticResource VisibleWhen}}">
+                            <StackPanel>
+                                <DockPanel LastChildFill="False" Margin="0,0,0,10">
+                                    <TextBlock DockPanel.Dock="Left" Text="내 프로그램에서는 이렇게 써요" Style="{StaticResource Text.Subtitle}"/>
+                                    <TextBlock DockPanel.Dock="Right" Text="run_example.py에 같은 코드가 있어요" Style="{StaticResource Text.Caption}" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <Border Background="{StaticResource Brush.Log.Background}" CornerRadius="8" Padding="12,10,6,10">
+                                    <DockPanel LastChildFill="True">
+                                        <Button DockPanel.Dock="Right" VerticalAlignment="Top" Margin="0,-4,0,0" Style="{StaticResource Button.Quiet.Small}" Command="{Binding CopySnippetCommand}"
+                                                Foreground="{StaticResource Brush.Night.Caption}" ToolTip="코드를 복사해요">
+                                            <StackPanel Orientation="Horizontal">
+                                                <c:Icon Glyph="Copy" FontSize="12" Margin="0,0,5,0"/>
+                                                <TextBlock Text="복사" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                        </Button>
+                                        <!-- the lines as they are: in a window too narrow for the longest one they move sideways -->
+                                        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" Focusable="False" c:WheelPass.ToParent="True">
+                                            <TextBlock Text="{Binding OrtSnippet}" FontFamily="{StaticResource Font.Mono}" FontSize="12" Foreground="{StaticResource Brush.Log.Text}" TextWrapping="NoWrap"
+                                                       LineStackingStrategy="BlockLineHeight" LineHeight="19"/>
+                                        </ScrollViewer>
+                                    </DockPanel>
+                                </Border>
+                                <ItemsControl ItemsSource="{Binding OrtIo}" Focusable="False" Margin="0,10,0,0" Grid.IsSharedSizeScope="True">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate DataType="{x:Type vm:OrtIoRow}">
+                                            <Grid Margin="0,3">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" SharedSizeGroup="exportOrtName"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Style="{StaticResource Text.Caption}" FontSize="13" LineHeight="20" Margin="0,0,16,0">
+                                                    <Run Text="{Binding Kind, Mode=OneWay}"/><Run Text=" "/><Run Text="{Binding Name, Mode=OneWay}" FontFamily="{StaticResource Font.Mono}" FontSize="12.5" Foreground="{StaticResource Brush.Text.Primary}"/>
+                                                </TextBlock>
+                                                <TextBlock Grid.Column="1" Style="{StaticResource Text.Body}" FontSize="13" LineHeight="20" Foreground="{StaticResource Brush.Text.Heading}" TextWrapping="Wrap">
+                                                    <Run Text="{Binding Text, Mode=OneWay}"/><Run Text="{Binding Detail, Mode=OneWay}" Foreground="{StaticResource Brush.Text.Muted}"/>
+                                                </TextBlock>
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                                <TextBlock Text="{Binding OrtInputHelp}" Style="{StaticResource Text.Help}"/>
+                                <TextBlock Text="{Binding OrtExampleHelp}" Style="{StaticResource Text.Help}"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </DockPanel>
+
+            <!-- at the smallest window the two cards are taller than the page when the ONNX Runtime commands show (their
+                 line about the board): the column scrolls then, its bar in the page's margin so the cards keep their width -->
+            <ScrollViewer x:Name="Side" Grid.Column="2" Margin="0,0,-14,0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+                <StackPanel>
+                    <StackPanel.Style>
+                        <Style TargetType="StackPanel">
+                            <Setter Property="Margin" Value="0,0,14,0"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding ComputedVerticalScrollBarVisibility, ElementName=Side}" Value="Visible">
+                                    <Setter Property="Margin" Value="0,0,4,0"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </StackPanel.Style>
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="보드에서 실행하기" Style="{StaticResource Text.Subtitle}" Margin="0,0,0,8"/>
+                            <Border Style="{StaticResource Seg.Frame}" Margin="0,0,0,10" Visibility="{Binding HasBothWays, Converter={StaticResource VisibleWhen}}">
+                                <StackPanel Orientation="Horizontal">
+                                    <RadioButton Style="{StaticResource Export.SegSmall}" GroupName="exportWay" Tag="first" Content="보드 폴더" IsChecked="{Binding IsBoardCommands}"/>
+                                    <RadioButton Style="{StaticResource Export.SegSmall}" GroupName="exportWay" Tag="last" Content="ONNX Runtime" IsChecked="{Binding IsOrtCommands}"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Background="{StaticResource Brush.Log.Background}" CornerRadius="8" Padding="12,10">
+                                <TextBlock Text="{Binding RunCommands}" FontFamily="{StaticResource Font.Mono}" FontSize="11.5" Foreground="{StaticResource Brush.Log.Text}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                                           LineStackingStrategy="BlockLineHeight" LineHeight="19"/>
+                            </Border>
+                            <TextBlock Text="폴더를 통째로 보드에 복사한 뒤 실행합니다. 같은 내용이 README에도 들어갑니다." Style="{StaticResource Text.Help}"/>
+                            <Border Style="{StaticResource Callout.Warning}" Margin="0,10,0,0" Visibility="{Binding ShowNetSoWarning, Converter={StaticResource VisibleWhen}}">
+                                <TextBlock Text="net.so가 없어요. 보드에서 모델을 쓰려면 필요합니다. README에 직접 만드는 방법을 적어 둡니다." Style="{StaticResource Callout.Text}"/>
+                            </Border>
+                            <!-- with the ONNX Runtime commands: what the connected board has of ONNX Runtime (mockup-onnxruntime ①:
+                                 "연결된 보드(…)에 ONNX Runtime이 없어요. 보드 › 유틸리티에서 설치"). Without a board, or until it
+                                 answered, what any board needs -->
+                            <Border Margin="0,10,0,0" Visibility="{Binding IsOrtCommands, Converter={StaticResource VisibleWhen}}">
+                                <Border.Style>
+                                    <Style TargetType="Border" BasedOn="{StaticResource Callout}">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsBoardMissingOrt}" Value="True">
+                                                <Setter Property="Background" Value="{StaticResource Brush.Status.WarningBg}"/>
+                                                <Setter Property="BorderBrush" Value="{StaticResource Brush.Status.WarningDot}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding IsBoardReadyForOrt}" Value="True">
+                                                <Setter Property="Background" Value="{StaticResource Brush.Status.SuccessBg}"/>
+                                                <Setter Property="BorderBrush" Value="{StaticResource Brush.Status.Success}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <Grid>
+                                    <TextBlock Style="{StaticResource Callout.Text}" Visibility="{Binding HasBoardNoteLink, Converter={StaticResource VisibleWhen}}">
+                                        <Run Text="{Binding BoardNoteText, Mode=OneWay}"/><Run Text=" "/><Hyperlink Command="{Binding OpenBoardUtilitiesCommand}" Foreground="{StaticResource Brush.Brand.Primary}"><Run Text="{Binding BoardNoteLink, Mode=OneWay}"/></Hyperlink>
+                                    </TextBlock>
+                                    <TextBlock Text="{Binding BoardNoteText}" Style="{StaticResource Callout.Text}"
+                                               Visibility="{Binding HasBoardNoteLink, Converter={StaticResource VisibleWhen}, ConverterParameter=invert}"/>
+                                </Grid>
+                            </Border>
+                            <!-- a connected board: the folder of these commands goes there in one click (the user's request of 2026-12-08);
+                                 after the line above, so what the board has of ONNX Runtime is read before the folder goes -->
+                            <StackPanel Margin="0,12,0,0" Visibility="{Binding BoardConnected, Converter={StaticResource VisibleWhen}}">
+                                <Button Style="{StaticResource Button.Secondary}" Command="{Binding SendToBoardCommand}" IsEnabled="{Binding CanSend}" HorizontalAlignment="Left">
+                                    <StackPanel Orientation="Horizontal">
+                                        <c:Icon Glyph="Upload" FontSize="14"/>
+                                        <TextBlock Text="보드로 보내기" Margin="7,0,0,0" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+                                <TextBlock Text="{Binding SendNote}" Style="{StaticResource Text.Help}"/>
+                                <TextBlock Text="{Binding SendingText}" Style="{StaticResource Text.Secondary}" FontSize="13" Margin="0,6,0,0"
+                                           Visibility="{Binding SendingText, Converter={StaticResource VisibleWhen}}"/>
+                                <Border Style="{StaticResource Callout}" Background="{StaticResource Brush.Status.SuccessBg}" BorderBrush="{StaticResource Brush.Status.Success}" Margin="0,10,0,0"
+                                        Visibility="{Binding SentText, Converter={StaticResource VisibleWhen}}">
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding SentText}" Style="{StaticResource Callout.Text}" FontWeight="SemiBold" Foreground="{StaticResource Brush.Text.Heading}"/>
+                                        <TextBlock Text="{Binding SentDetail}" Style="{StaticResource Callout.Text}"/>
+                                    </StackPanel>
+                                </Border>
+                                <Border Style="{StaticResource Callout.Danger}" Margin="0,10,0,0" Visibility="{Binding SendError, Converter={StaticResource VisibleWhen}}">
+                                    <TextBlock Text="{Binding SendError}" Style="{StaticResource Callout.Text}"/>
+                                </Border>
+                            </StackPanel>
+                            <!-- a split model: the CPU computes a large part (mockup-run-way ⑤) -->
+                            <Border Style="{StaticResource Callout.Warning}" Margin="0,10,0,0" Visibility="{Binding ShowSlow, Converter={StaticResource VisibleWhen}}">
+                                <DockPanel>
+                                    <c:Icon DockPanel.Dock="Left" Glyph="Warning" FontSize="16" Foreground="{StaticResource Brush.Status.Warning}" VerticalAlignment="Top" Margin="0,2,10,0"/>
+                                    <StackPanel>
+                                        <TextBlock Text="이 모델은 느려요" Style="{StaticResource Callout.Text}" FontWeight="SemiBold" Foreground="{StaticResource Brush.Text.Heading}"/>
+                                        <TextBlock Text="{Binding SlowText}" Style="{StaticResource Callout.Text}"/>
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card.Flat}" Margin="0,12,0,0">
+                        <StackPanel>
+                            <TextBlock Text="문제가 생겼나요?" Style="{StaticResource Text.BodyStrong}"/>
+                            <TextBlock Style="{StaticResource Text.Caption}" TextWrapping="Wrap" Margin="0,4,0,10"
+                                       Text="진단 패키지에는 설정과 실행 기록(로그)이 들어갑니다. 모델 파일과 사진은 넣지 않습니다. 로그에는 폴더 경로가 들어 있습니다."/>
+                            <Button Style="{StaticResource Button.Secondary}" Content="진단 패키지 만들기" Command="{Binding MakeDiagnosticsCommand}" HorizontalAlignment="Left"/>
+                            <TextBlock Text="{Binding DiagnosticsPath}" Style="{StaticResource Text.Mono}" TextWrapping="Wrap" Margin="0,8,0,0"
+                                       Visibility="{Binding DiagnosticsPath, Converter={StaticResource VisibleWhen}}"/>
                         </StackPanel>
                     </Border>
                 </StackPanel>
             </ScrollViewer>
-
-            <StackPanel Grid.Column="2">
-                <Border Style="{StaticResource Card}">
-                    <StackPanel>
-                        <TextBlock Text="보드에서 실행하기" Style="{StaticResource Text.Subtitle}" Margin="0,0,0,8"/>
-                        <Border Background="{StaticResource Brush.Log.Background}" CornerRadius="8" Padding="12,10">
-                            <TextBlock Text="{Binding BoardCommands}" FontFamily="{StaticResource Font.Mono}" FontSize="11.5" Foreground="{StaticResource Brush.Log.Text}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
-                                       LineStackingStrategy="BlockLineHeight" LineHeight="19"/>
-                        </Border>
-                        <TextBlock Text="폴더를 통째로 보드에 복사한 뒤 실행합니다. 같은 내용이 README에도 들어갑니다." Style="{StaticResource Text.Help}"/>
-                        <Border Style="{StaticResource Callout.Warning}" Margin="0,10,0,0" Visibility="{Binding HasNetSo, Converter={StaticResource VisibleWhen}, ConverterParameter=invert}">
-                            <TextBlock Text="net.so가 없어요. 보드에서 모델을 쓰려면 필요합니다. README에 직접 만드는 방법을 적어 둡니다." Style="{StaticResource Callout.Text}"/>
-                        </Border>
-                    </StackPanel>
-                </Border>
-                <Border Style="{StaticResource Card.Flat}" Margin="0,12,0,0">
-                    <StackPanel>
-                        <TextBlock Text="문제가 생겼나요?" Style="{StaticResource Text.BodyStrong}"/>
-                        <TextBlock Style="{StaticResource Text.Caption}" TextWrapping="Wrap" Margin="0,4,0,10"
-                                   Text="진단 패키지에는 설정과 실행 기록(로그)이 들어갑니다. 모델 파일과 사진은 넣지 않습니다. 로그에는 폴더 경로가 들어 있습니다."/>
-                        <Button Style="{StaticResource Button.Secondary}" Content="진단 패키지 만들기" Command="{Binding MakeDiagnosticsCommand}" HorizontalAlignment="Left"/>
-                        <TextBlock Text="{Binding DiagnosticsPath}" Style="{StaticResource Text.Mono}" TextWrapping="Wrap" Margin="0,8,0,0"
-                                   Visibility="{Binding DiagnosticsPath, Converter={StaticResource VisibleWhen}}"/>
-                    </StackPanel>
-                </Border>
-            </StackPanel>
         </Grid>
     </DockPanel>
 </UserControl>

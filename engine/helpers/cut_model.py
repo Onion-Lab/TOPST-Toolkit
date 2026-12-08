@@ -1,10 +1,19 @@
 """Cuts an ONNX model at the operators chosen on the graph (design section 5.7).
 
     python cut_model.py --toolkit <toolkit root> --out <json> --model <file.onnx> --output-dir <dir> --stem <name>
-                        --nodes <operator name> [<operator name> ...]
+                        --nodes <operator name> [<operator name> ...] [--split]
 
 The result of each chosen operator becomes an output of the model; everything behind it is removed, and so is every
 branch no remaining output needs. An output of the original model that is not behind a cut stays.
+
+--split  the NPU part of a split model (graph_model.py, verdict "split"): the chosen operators may lie behind one
+         another, because the part keeps everything their results need and nothing else (a result can be handed
+         over and read inside the part as well). No output of the original model stays; the rest of the model runs
+         on the board's CPU with ONNX Runtime.
+
+The answer also says what the board's CPU would need for the part behind the cut ("cpuMs", graph_model.Costs), and
+which operator types of that part the app's board code generator (tail_graph.py) does not turn into C
+("boardCodeGaps"; empty: it may, the generator itself decides when the build runs it).
 
   <stem>_extracted.onnx   the cut model
   <stem>.bin              only when the cut is the head of an exported YOLOv8 model: the grid file of prepare_yolo.py,
@@ -19,12 +28,33 @@ import sys
 from _common import add_onnx_path, parser, run
 
 
+def board_code_gaps(graph, nodes, costs):
+    """The operator types in `nodes` that tail_graph.TailGenerator does not turn into C, sorted."""
+    import tail_graph as tg
+    known = set(tg.MOVES) | set(tg.UNARY) | set(tg.BINARY) | {"Cast", "Softmax", "Shape", "Constant", "ConstantOfShape", "Range"}
+    gaps = set()
+    for i in nodes:
+        n = graph.nodes[i]
+        if n.op_type == "Conv":     # only a 1x1 convolution without stride, padding, dilation or groups
+            w = costs.dims(n.input[1]) if len(n.input) > 1 else None
+            attrs = dict((a.name, list(a.ints) if len(a.ints) else a.i) for a in n.attribute)
+            pointwise = (w is not None and len(w) == 4 and w[2] == 1 and w[3] == 1 and attrs.get("group", 1) == 1
+                         and all(v == 1 for v in attrs.get("strides", [1, 1]))
+                         and all(v == 0 for v in attrs.get("pads", [0, 0, 0, 0]))
+                         and all(v == 1 for v in attrs.get("dilations", [1, 1])))
+            if not pointwise:
+                gaps.add("Conv")
+        elif n.op_type not in known:
+            gaps.add(n.op_type)
+    return sorted(gaps)
+
+
 def main(args):
     add_onnx_path()
     import onnx
     from onnx import shape_inference
 
-    from graph_model import Graph, cut_effect, dims_of, find_yolo_v8
+    from graph_model import Costs, Graph, cut_effect, dims_of, find_yolo_v8, rest_of
     from prepare_yolo import extract, grid_values, write_grid_file
 
     path = os.path.abspath(args.model)
@@ -48,7 +78,7 @@ def main(args):
 
     behind = graph.reach(cut, graph.children)
     nested = [graph.names[i] for i in cut if i in behind]
-    if nested:
+    if nested and not args.split:
         result["problems"].append("these operators are behind another chosen one: %s" % ", ".join(nested))
         return result
 
@@ -73,7 +103,7 @@ def main(args):
     except Exception:
         head = None
     ordered = None
-    if head is not None and set(cut) == set(i for cls, box, _ in head["pairs"] for i in (cls, box)):
+    if head is not None and not args.split and set(cut) == set(i for cls, box, _ in head["pairs"] for i in (cls, box)):
         pairs = head["pairs"]
         sizes = [shapes.get(graph.nodes[cls].output[0]) for cls, _, _ in pairs]
         channels = set(c for _, _, c in pairs)
@@ -88,10 +118,17 @@ def main(args):
     names = []
     for i in ordered:
         names += [o for o in graph.nodes[i].output if o]
-    kept_outputs = [name for name, producer in graph.outputs if producer is not None and producer not in behind and name not in names]
+    kept_outputs = [] if args.split else \
+        [name for name, producer in graph.outputs if producer is not None and producer not in behind and name not in names]
     names += kept_outputs
     for name in names:
         shapes.setdefault(name, None)
+    for value in model.graph.input:
+        shapes.setdefault(value.name, dims_of(value))
+    costs = Costs(graph, shapes, dict((t.name, list(t.dims)) for t in model.graph.initializer))
+    handed = set(names)
+    rest = rest_of(graph, handed)
+    cpu_ms = costs.cpu_ms(rest, [n for n in names if n not in kept_outputs])
 
     gone, dropped = cut_effect(graph, cut)
     stem = args.stem or os.path.splitext(os.path.basename(path))[0]
@@ -109,7 +146,11 @@ def main(args):
         "extracted": extracted_path,
         "outputs": [{"name": n, "shape": shapes.get(n)} for n in names],
         "nodes": [graph.names[i] for i in ordered],
+        "split": bool(args.split),
         "keptOutputs": kept_outputs,
+        "cpuOps": len(rest),
+        "cpuMs": cpu_ms,
+        "boardCodeGaps": board_code_gaps(graph, rest, costs),
         "removedNodes": sum(1 for n in graph.nodes if n.op_type != "Constant") - sum(1 for n in extracted.graph.node if n.op_type != "Constant"),
         "keptNodes": sum(1 for n in extracted.graph.node if n.op_type != "Constant"),
         "opset": next((o.version for o in model.opset_import if o.domain in ("", "ai.onnx")), None),
@@ -133,4 +174,5 @@ if __name__ == "__main__":
     ap.add_argument("--output-dir", required=True, help="folder for <stem>_extracted.onnx")
     ap.add_argument("--stem", default=None, help="file name stem of the results (default: the model's)")
     ap.add_argument("--nodes", required=True, nargs="+", help="names of the operators to cut at")
+    ap.add_argument("--split", action="store_true", help="the NPU part of a split model: chosen operators may lie behind one another")
     sys.exit(run(main, ap.parse_args()))

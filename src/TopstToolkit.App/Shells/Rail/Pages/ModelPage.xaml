@@ -11,8 +11,11 @@
             <Border BorderBrush="{StaticResource Brush.Border.Default}" BorderThickness="1" CornerRadius="10" Padding="14,10" Margin="0,0,12,0">
                 <StackPanel>
                     <TextBlock Text="{Binding Label}" Style="{StaticResource Text.Caption}" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock x:Name="value" Text="{Binding Value}" FontFamily="{StaticResource Font.Ui}" FontSize="21" FontWeight="Bold"
-                               LineHeight="28" LineStackingStrategy="BlockLineHeight" Foreground="{StaticResource Brush.Text.Heading}" TextTrimming="CharacterEllipsis"/>
+                    <!-- a value too wide for a narrow window gets smaller instead of losing its end -->
+                    <Viewbox Height="28" Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Left">
+                        <TextBlock x:Name="value" Text="{Binding Value}" FontFamily="{StaticResource Font.Ui}" FontSize="21" FontWeight="Bold"
+                                   LineHeight="28" LineStackingStrategy="BlockLineHeight" Foreground="{StaticResource Brush.Text.Heading}"/>
+                    </Viewbox>
                     <TextBlock Text="{Binding Note}" Style="{StaticResource Text.Caption}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Note}"/>
                 </StackPanel>
             </Border>
@@ -37,6 +40,81 @@
                 </Grid>
             </Border>
         </DataTemplate>
+
+        <!-- what a way gives, on the "실행 방법" card: "박스 계산  앱이 넣는 빠른 코드 · 약 0.4 ms". DataContext: vm:FactRow -->
+        <DataTemplate x:Key="Way.Line" DataType="{x:Type vm:FactRow}">
+            <TextBlock Style="{StaticResource Text.Caption}" TextWrapping="Wrap" Margin="0,2,0,0">
+                <Run Text="{Binding Label, Mode=OneWay}" FontWeight="Medium" Foreground="{StaticResource Brush.Text.Secondary}"/><Run Text="  "/><Run Text="{Binding Value, Mode=OneWay}"/>
+            </TextBlock>
+        </DataTemplate>
+
+        <!-- a line of a fact card on the right: label, value and a smaller line under it. DataContext: vm:WayFact -->
+        <DataTemplate x:Key="Way.Fact" DataType="{x:Type vm:WayFact}">
+            <Grid Margin="0,3">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding Label}" Style="{StaticResource Text.Caption}" FontSize="13" LineHeight="20" Margin="0,0,16,0"/>
+                <StackPanel Grid.Column="1">
+                    <TextBlock x:Name="v" Text="{Binding Value}" Style="{StaticResource Text.Body}" FontSize="13" LineHeight="20" TextAlignment="Right" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding Sub}" Style="{StaticResource Text.Caption}" TextAlignment="Right" TextWrapping="Wrap"
+                               Visibility="{Binding Sub, Converter={StaticResource VisibleWhen}}"/>
+                </StackPanel>
+            </Grid>
+            <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding Strong}" Value="True">
+                    <Setter TargetName="v" Property="FontWeight" Value="SemiBold"/>
+                    <Setter TargetName="v" Property="Foreground" Value="{StaticResource Brush.Text.Heading}"/>
+                </DataTrigger>
+            </DataTemplate.Triggers>
+        </DataTemplate>
+
+        <!-- "이 뒤로 달라지는 것": the step and what changes there. DataContext: vm:FactRow -->
+        <DataTemplate x:Key="Way.Change" DataType="{x:Type vm:FactRow}">
+            <Grid Margin="0,0,0,8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="76"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding Label}" Style="{StaticResource Text.BodyStrong}" FontSize="13" LineHeight="19"/>
+                <TextBlock Grid.Column="1" Text="{Binding Value}" Style="{StaticResource Text.Secondary}" FontSize="13" LineHeight="19" TextWrapping="Wrap"/>
+            </Grid>
+        </DataTemplate>
+
+        <!-- the small table of the "…을 추천하는 까닭" card. DataContext: vm:FactRow -->
+        <DataTemplate x:Key="Way.Compare" DataType="{x:Type vm:FactRow}">
+            <Border BorderBrush="{StaticResource Brush.Border.Default}" BorderThickness="0,0,0,1" Padding="0,4">
+                <DockPanel>
+                    <TextBlock DockPanel.Dock="Right" Text="{Binding Value}" Style="{StaticResource Text.BodyStrong}" FontSize="13" LineHeight="20"/>
+                    <TextBlock Text="{Binding Label}" Style="{StaticResource Text.Body}" FontSize="13" LineHeight="20"/>
+                </DockPanel>
+            </Border>
+        </DataTemplate>
+
+        <!-- the name and words of a way; grey when the model cannot take it (mockup-run-way ③) -->
+        <Style x:Key="Way.Name" TargetType="TextBlock" BasedOn="{StaticResource Text.BodyStrong}">
+            <Setter Property="FontSize" Value="14"/>
+            <Setter Property="LineHeight" Value="20"/>
+            <Setter Property="Foreground" Value="{StaticResource Brush.Text.Heading}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsEnabled, RelativeSource={RelativeSource AncestorType=RadioButton}}" Value="False">
+                    <Setter Property="Foreground" Value="#8D939D"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="Way.Text" TargetType="TextBlock" BasedOn="{StaticResource Text.Secondary}">
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="LineHeight" Value="20"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Margin" Value="0,3,0,0"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsEnabled, RelativeSource={RelativeSource AncestorType=RadioButton}}" Value="False">
+                    <Setter Property="Foreground" Value="#8D939D"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
 
         <!-- the guidance box takes the tone of what it says -->
         <Style x:Key="Guess.Box" TargetType="Border" BasedOn="{StaticResource Callout}">
@@ -88,16 +166,17 @@
                     <!-- a model is in -->
                     <StackPanel Visibility="{Binding HasModel, Converter={StaticResource VisibleWhen}}">
                         <Border Style="{StaticResource Card}">
-                            <DockPanel LastChildFill="False">
+                            <!-- the button keeps its words in a narrow window; the line under the name gives way -->
+                            <DockPanel LastChildFill="True">
+                                <Button DockPanel.Dock="Right" Style="{StaticResource Button.Secondary}" Content="다른 모델로 바꾸기" Command="{Binding PickCommand}" VerticalAlignment="Center"
+                                        Margin="12,0,0,0" IsEnabled="{Binding IsBusy, Converter={StaticResource Not}}" ToolTip="다른 파일을 이 화면에 끌어다 놓아도 됩니다"/>
                                 <Border DockPanel.Dock="Left" Width="40" Height="40" CornerRadius="10" Background="{StaticResource Brush.Brand.PrimaryTint}">
                                     <c:Icon Glyph="Document" FontSize="18" Foreground="{StaticResource Brush.Brand.Primary}"/>
                                 </Border>
-                                <StackPanel DockPanel.Dock="Left" Margin="12,0,0,0" VerticalAlignment="Center">
-                                    <TextBlock Text="{Binding FileName}" Style="{StaticResource Text.Subtitle}" ToolTip="{Binding FileOrigin}"/>
-                                    <TextBlock Text="{Binding FileSummary}" Style="{StaticResource Text.Caption}"/>
+                                <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding FileName}" Style="{StaticResource Text.Subtitle}" ToolTip="{Binding FileOrigin}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Text="{Binding FileSummary}" Style="{StaticResource Text.Caption}" TextTrimming="CharacterEllipsis" ToolTip="{Binding FileSummary}"/>
                                 </StackPanel>
-                                <Button DockPanel.Dock="Right" Style="{StaticResource Button.Secondary}" Content="다른 모델로 바꾸기" Command="{Binding PickCommand}" VerticalAlignment="Center"
-                                        IsEnabled="{Binding IsBusy, Converter={StaticResource Not}}" ToolTip="다른 파일을 이 화면에 끌어다 놓아도 됩니다"/>
                             </DockPanel>
                         </Border>
 
@@ -117,7 +196,18 @@
                                     <TextBlock DockPanel.Dock="Left" Text="NPU 점검" Style="{StaticResource Text.Subtitle}"/>
                                     <c:Chip DockPanel.Dock="Left" Text="{Binding CheckChipText}" Kind="{Binding CheckChipKind}" Margin="10,0,0,0"
                                             Visibility="{Binding CheckChipText, Converter={StaticResource VisibleWhen}}"/>
-                                    <TextBlock DockPanel.Dock="Right" Text="{Binding CheckCaption}" Style="{StaticResource Text.Caption}" VerticalAlignment="Center"/>
+                                    <!-- with the "실행 방법" card below, the graph button sits here (mockup-run-way) -->
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource Button.Secondary.Small}" Command="{Binding OpenGraphCommand}" Margin="10,0,0,0"
+                                            Visibility="{Binding ShowTitleGraph, Converter={StaticResource VisibleWhen}}">
+                                        <StackPanel Orientation="Horizontal">
+                                            <c:Icon Glyph="Graph" FontSize="13" Margin="0,0,6,0"/>
+                                            <TextBlock Text="{Binding GraphButtonText}" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <!-- "점검 3.1초 · 레이어 246개" whole or not at all: a narrow window would cut it to "점…" -->
+                                    <c:WholeOrNothing DockPanel.Dock="Right" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding CheckCaption}" Style="{StaticResource Text.Caption}"/>
+                                    </c:WholeOrNothing>
                                 </DockPanel>
 
                                 <c:CheckStrip Margin="0,12,0,0" Mode="{Binding StripMode}" RunText="{Binding StripRunText}" TailText="{Binding StripTailText}"
@@ -135,7 +225,7 @@
                                     </ItemsControl.ItemsPanel>
                                 </ItemsControl>
 
-                                <DockPanel LastChildFill="False" Margin="0,14,0,0">
+                                <DockPanel LastChildFill="False" Margin="0,14,0,0" Visibility="{Binding ShowWays, Converter={StaticResource VisibleWhen}, ConverterParameter=invert}">
                                     <Button DockPanel.Dock="Left" Style="{StaticResource Button.Primary}" Command="{Binding OpenGraphCommand}" Margin="0,0,8,0"
                                             Visibility="{Binding ShowGraphPrimary, Converter={StaticResource VisibleWhen}}">
                                         <StackPanel Orientation="Horizontal">
@@ -173,6 +263,63 @@
                             </StackPanel>
                         </Border>
 
+                        <!-- 실행 방법: 기본 or ONNX Runtime (docs/mockups/mockup-run-way.html ① ~ ④). A split model has no 기본, and
+                             ONNX Runtime is proposed until the user says yes -->
+                        <Border Style="{StaticResource Card}" Margin="0,16,0,0" Visibility="{Binding WaysVisible, Converter={StaticResource VisibleWhen}}">
+                            <StackPanel>
+                                <DockPanel LastChildFill="False">
+                                    <TextBlock DockPanel.Dock="Left" Text="실행 방법" Style="{StaticResource Text.Subtitle}"/>
+                                    <TextBlock DockPanel.Dock="Right" Text="{Binding WaysNote}" Style="{StaticResource Text.Caption}" VerticalAlignment="Center"/>
+                                </DockPanel>
+                                <TextBlock Text="{Binding WaysCaption}" Style="{StaticResource Text.Caption}" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                                <UniformGrid Columns="2" Margin="0,12,-12,0">
+                                    <RadioButton Style="{StaticResource Choice.Radio}" Margin="0,0,12,0" IsChecked="{Binding IsBasic}" IsEnabled="{Binding CanChooseBasic}">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="기본" Style="{StaticResource Way.Name}"/>
+                                                <c:Chip Text="{Binding BasicBadge}" Kind="{Binding BasicBadgeKind}" Margin="8,0,0,0" VerticalAlignment="Center"
+                                                        Visibility="{Binding BasicBadge, Converter={StaticResource VisibleWhen}}"/>
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding BasicText}" Style="{StaticResource Way.Text}"/>
+                                            <ItemsControl ItemsSource="{Binding BasicLines}" ItemTemplate="{StaticResource Way.Line}" Focusable="False" Margin="0,2,0,0"/>
+                                        </StackPanel>
+                                    </RadioButton>
+                                    <RadioButton Style="{StaticResource Choice.Radio}" Margin="0,0,12,0" IsChecked="{Binding IsOrt}" Tag="{Binding OrtTag}">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="ONNX Runtime" Style="{StaticResource Way.Name}"/>
+                                                <c:Chip Text="{Binding OrtBadge}" Kind="{Binding OrtBadgeKind}" Margin="8,0,0,0" VerticalAlignment="Center"
+                                                        Visibility="{Binding OrtBadge, Converter={StaticResource VisibleWhen}}"/>
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding OrtText}" Style="{StaticResource Way.Text}"/>
+                                            <ItemsControl ItemsSource="{Binding OrtLines}" ItemTemplate="{StaticResource Way.Line}" Focusable="False" Margin="0,2,0,0"/>
+                                            <TextBlock Text="{Binding OrtSlowText}" FontSize="12" LineHeight="18" FontWeight="Medium" Foreground="{StaticResource Brush.Status.Warning}"
+                                                       TextWrapping="Wrap" Margin="0,4,0,0" Visibility="{Binding OrtSlowText, Converter={StaticResource VisibleWhen}}"/>
+                                        </StackPanel>
+                                    </RadioButton>
+                                </UniformGrid>
+                                <DockPanel LastChildFill="True" Margin="0,14,0,0">
+                                    <Button DockPanel.Dock="Left" Style="{StaticResource Button.Primary}" Command="{Binding AcceptOrtCommand}" Margin="0,0,8,0"
+                                            Visibility="{Binding ShowAcceptOrt, Converter={StaticResource VisibleWhen}}">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="ONNX Runtime으로 진행" VerticalAlignment="Center"/>
+                                            <c:Icon Glyph="ArrowRight" FontSize="12" Margin="7,0,0,0"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <Button DockPanel.Dock="Left" Style="{StaticResource Button.Secondary}" Command="{Binding PickCommand}" Content="다른 모델 가져오기" Margin="0,0,8,0"
+                                            Visibility="{Binding ShowAcceptOrt, Converter={StaticResource VisibleWhen}}"/>
+                                    <Button DockPanel.Dock="Left" Style="{StaticResource Button.Primary}" Command="{Binding NextCommand}" Margin="0,0,8,0"
+                                            Visibility="{Binding ShowAcceptOrt, Converter={StaticResource VisibleWhen}, ConverterParameter=invert}">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="{Binding NextText}" VerticalAlignment="Center"/>
+                                            <c:Icon Glyph="ArrowRight" FontSize="12" Margin="7,0,0,0"/>
+                                        </StackPanel>
+                                    </Button>
+                                    <TextBlock Text="{Binding WaysNextNote}" Style="{StaticResource Text.Caption}" VerticalAlignment="Center" TextAlignment="Right" TextWrapping="Wrap" Margin="8,0,0,0"/>
+                                </DockPanel>
+                            </StackPanel>
+                        </Border>
+
                         <!-- no file card and no structure card (2026-11-23): the summary under the name says what the model is,
                              and the copies in the project (the cut model, the grid file) are the app's business -->
                     </StackPanel>
@@ -196,9 +343,73 @@
 
                     <Border Style="{StaticResource Card}" Margin="0,0,0,12" Visibility="{Binding HasAfter, Converter={StaticResource VisibleWhen}}">
                         <StackPanel>
-                            <TextBlock Text="잘라낸 부분" Style="{StaticResource Text.Subtitle}" Margin="0,0,0,8"/>
-                            <ItemsControl ItemsSource="{Binding After}" ItemTemplate="{StaticResource Part.Fact}" Focusable="False"/>
+                            <TextBlock Text="{Binding AfterTitle}" Style="{StaticResource Text.Subtitle}" Margin="0,0,0,8"/>
+                            <ItemsControl ItemsSource="{Binding After}" ItemTemplate="{StaticResource Way.Fact}" Focusable="False"/>
                         </StackPanel>
+                    </Border>
+
+                    <!-- a split model before the yes: what ONNX Runtime would do (mockup-run-way ③) -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,12" Visibility="{Binding HasOrtFacts, Converter={StaticResource VisibleWhen}}">
+                        <StackPanel>
+                            <TextBlock Text="ONNX Runtime으로 돌리면" Style="{StaticResource Text.Subtitle}" Margin="0,0,0,8"/>
+                            <ItemsControl ItemsSource="{Binding OrtFacts}" ItemTemplate="{StaticResource Way.Fact}" Focusable="False"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- and after it: what the next steps do differently (mockup-run-way ④) -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,12" Visibility="{Binding HasChanges, Converter={StaticResource VisibleWhen}}">
+                        <StackPanel>
+                            <TextBlock Text="이 뒤로 달라지는 것" Style="{StaticResource Text.Subtitle}" Margin="0,0,0,10"/>
+                            <ItemsControl ItemsSource="{Binding Changes}" ItemTemplate="{StaticResource Way.Change}" Focusable="False"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- why the recommended way (mockup-run-way ①) -->
+                    <Border Style="{StaticResource Card.Flat}" Margin="0,0,0,12" Visibility="{Binding HasCompare, Converter={StaticResource VisibleWhen}}">
+                        <StackPanel>
+                            <TextBlock Text="{Binding CompareTitle}" Style="{StaticResource Text.BodyStrong}" FontSize="13.5"/>
+                            <TextBlock Text="{Binding CompareText}" Style="{StaticResource Text.Secondary}" FontSize="12.5" LineHeight="19" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                            <ItemsControl ItemsSource="{Binding Compare}" ItemTemplate="{StaticResource Way.Compare}" Focusable="False" Margin="0,6,0,0"
+                                          Visibility="{Binding HasCompareRows, Converter={StaticResource VisibleWhen}}"/>
+                            <TextBlock Text="{Binding CompareNote}" Style="{StaticResource Text.Caption}" TextWrapping="Wrap" Margin="0,6,0,0"
+                                       Visibility="{Binding CompareNote, Converter={StaticResource VisibleWhen}}"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- ONNX Runtime picked where 기본 is much faster (mockup-run-way ②) -->
+                    <Border Style="{StaticResource Callout.Warning}" Margin="0,0,0,12" Visibility="{Binding SlowTitle, Converter={StaticResource VisibleWhen}}">
+                        <DockPanel>
+                            <c:Icon DockPanel.Dock="Left" Glyph="Warning" FontSize="16" Foreground="{StaticResource Brush.Status.Warning}" VerticalAlignment="Top" Margin="0,2,10,0"/>
+                            <StackPanel>
+                                <TextBlock Text="{Binding SlowTitle}" Style="{StaticResource Callout.Text}" FontWeight="SemiBold" Foreground="{StaticResource Brush.Text.Heading}"/>
+                                <TextBlock Text="{Binding SlowText}" Style="{StaticResource Callout.Text}"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- what the connected board has of ONNX Runtime (mockup-run-way ② ④), as on 7 내보내기 -->
+                    <Border Margin="0,0,0,12" Visibility="{Binding ShowBoardNote, Converter={StaticResource VisibleWhen}}">
+                        <Border.Style>
+                            <Style TargetType="Border" BasedOn="{StaticResource Callout}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsBoardMissingOrt}" Value="True">
+                                        <Setter Property="Background" Value="{StaticResource Brush.Status.WarningBg}"/>
+                                        <Setter Property="BorderBrush" Value="{StaticResource Brush.Status.WarningDot}"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IsBoardReadyForOrt}" Value="True">
+                                        <Setter Property="Background" Value="{StaticResource Brush.Status.SuccessBg}"/>
+                                        <Setter Property="BorderBrush" Value="{StaticResource Brush.Status.Success}"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
+                        <Grid>
+                            <TextBlock Style="{StaticResource Callout.Text}" Visibility="{Binding HasBoardNoteLink, Converter={StaticResource VisibleWhen}}">
+                                <Run Text="{Binding BoardNoteText, Mode=OneWay}"/><Run Text=" "/><Hyperlink Command="{Binding OpenBoardUtilitiesCommand}" Foreground="{StaticResource Brush.Brand.Primary}"><Run Text="{Binding BoardNoteLink, Mode=OneWay}"/></Hyperlink>
+                            </TextBlock>
+                            <TextBlock Text="{Binding BoardNoteText}" Style="{StaticResource Callout.Text}"
+                                       Visibility="{Binding HasBoardNoteLink, Converter={StaticResource VisibleWhen}, ConverterParameter=invert}"/>
+                        </Grid>
                     </Border>
 
                     <Border Style="{StaticResource Card.Flat}" Margin="0,0,0,12" Visibility="{Binding HasBadLayers, Converter={StaticResource VisibleWhen}}">

@@ -11,7 +11,14 @@ using TopstToolkit.Core.Board;
 namespace TopstToolkit.App.ViewModels;
 
 /// <summary>A model folder on the board: one the app put there, or one of the board's own.</summary>
-public sealed record BoardModelRow(BoardModelInfo Info, string Title, string Caption, bool IsApp);
+public sealed record BoardModelRow(BoardModelInfo Info, string Title, string Caption, bool IsApp)
+{
+    /// <summary>The app's runner runs it (실행 방법 "기본"): its folder has net.so.</summary>
+    public bool HasBasic => Info.HasBasic;
+
+    /// <summary>ONNX Runtime runs it (실행 방법 "ONNX Runtime"): its ONNX Runtime form is in the folder.</summary>
+    public bool HasOrt => Info.HasOrt;
+}
 
 /// <summary>
 /// 보드 › 올린 모델 · 관리 (docs/mockups/mockup-board.html ⑤): the models on the board, the speed of the NPU alone,
@@ -44,7 +51,11 @@ public partial class BoardManageViewModel : ObservableObject
 
     public Task Ready { get; private set; } = Task.CompletedTask;
 
-    public Task RefreshAsync() => Ready = LoadModelsAsync();
+    public Task RefreshAsync()
+    {
+        RunnerCannotRun = _page.Run.IsOrtOnlyTarget;
+        return Ready = LoadModelsAsync();
+    }
 
     private async Task LoadModelsAsync()
     {
@@ -121,12 +132,13 @@ public partial class BoardManageViewModel : ObservableObject
     {
         if (row is null || !row.IsApp || Board.Agent is not { } agent)
             return;
-        if (!_services.Dialogs.Confirm("보드에서 지우기", $"보드에서 {row.Title}을(를) 지울까요? PC의 프로젝트는 그대로 있어요."))
+        if (!_services.Dialogs.Confirm($"보드에서 {row.Title}을(를) 지울까요?", "PC의 프로젝트는 그대로 있어요.", "지우기", danger: true))
             return;
         try
         {
             await agent.DeleteModelAsync(row.Info.Name);
-            await LoadModelsAsync();
+            _page.Run.ForgetBoardModel(row.Info);
+            await RefreshAsync();
         }
         catch (BoardException ex)
         {
@@ -141,7 +153,19 @@ public partial class BoardManageViewModel : ObservableObject
     [NotifyCanExecuteChangedFor(nameof(BenchCommand), nameof(StartSoakCommand))]
     private bool _isBusy;
 
-    private bool CanRun() => !IsBusy;
+    /// <summary>
+    /// 속도 재기 and 오래 돌려 보기 run what the run tab runs, with the app's runner. A model that runs only with ONNX
+    /// Runtime (design §11) has no net.so for it: both buttons are off, and their lines say why.
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(BenchHelp), nameof(SoakHelp))]
+    [NotifyCanExecuteChangedFor(nameof(BenchCommand), nameof(StartSoakCommand))]
+    private bool _runnerCannotRun;
+
+    public string BenchHelp => RunnerCannotRun ? "ONNX Runtime으로만 실행하는 모델이라 앱의 실행기로는 잴 수 없어요" : "NPU만 100번 돌려 실제 추론 시간을 재요";
+    public string SoakHelp => RunnerCannotRun ? "ONNX Runtime으로만 실행하는 모델이라 앱의 실행기로는 돌릴 수 없어요" : "계속 돌리며 온도와 속도를 기록해요";
+
+    private bool CanRun() => !IsBusy && !RunnerCannotRun;
 
     [RelayCommand(CanExecute = nameof(CanRun))]
     private async Task BenchAsync()
@@ -165,7 +189,8 @@ public partial class BoardManageViewModel : ObservableObject
             var bench = await agent.BenchAsync(target.RemoteDir, npu, 100, cts.Token);
             if (bench.Error is { } error)
                 throw new BoardException(BoardFailure.Command, "보드에서 모델을 돌리지 못했어요", error);
-            var text = $"평균 {Ms(bench.Average)} ms" + (target.PcEstimateMs is { } pc ? $" (PC 추정 {Ms(pc)} ms)" : "");
+            // no PC estimate next to an ONNX Runtime run: the app gives none for that way (RunWayTimes.NoEstimate)
+            var text = $"평균 {Ms(bench.Average)} ms" + (target.Ort is null && target.PcEstimateMs is { } pc ? $" (PC 추정 {Ms(pc)} ms)" : "");
             var label = $"{target.Title} · NPU {npu}";
             if (BenchRows.FirstOrDefault(r => r.Label == label) is { } old)
                 BenchRows.Remove(old);
@@ -334,7 +359,11 @@ public partial class BoardManageViewModel : ObservableObject
     {
         if (Board.Agent is not { } agent || Board.IsRunning)
             return;
-        if (!_services.Dialogs.Confirm("보드 다시 시작", "보드를 다시 시작할까요? 1분쯤 뒤에 다시 연결할 수 있어요."))
+        if (!_services.Dialogs.Confirm(new ConfirmRequest("보드를 다시 시작할까요?", "1분쯤 뒤에 다시 연결할 수 있어요.")
+            {
+                ConfirmText = "다시 시작",
+                Glyph = TopstToolkit.App.Controls.IconGlyph.Power,
+            }))
             return;
         try
         {

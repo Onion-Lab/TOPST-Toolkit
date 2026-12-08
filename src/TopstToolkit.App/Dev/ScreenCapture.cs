@@ -9,6 +9,7 @@ using TopstToolkit.App.Controls;
 using TopstToolkit.App.Services;
 using TopstToolkit.App.ViewModels;
 using TopstToolkit.Core.Board;
+using TopstToolkit.Core.Export;
 using TopstToolkit.Core.Pipeline;
 using TopstToolkit.Core.Presets;
 using TopstToolkit.Core.Projects;
@@ -26,12 +27,22 @@ namespace TopstToolkit.App.Dev;
 /// its screens again, without building (quick, for working on the look of a screen).</item>
 /// <item><c>--check &lt;model&gt;</c>: brings the model in — which checks it (design §5.7) — and captures step 1 and
 /// the graph "자를 곳" in the states a user can reach, without building (about ten seconds).</item>
+/// <item><c>--late-split &lt;model&gt;</c>: a split model in a project from before the split was found, through
+/// [ONNX Runtime으로 진행], the build and [다시 점검] (<see cref="LateSplitAsync"/>).</item>
 /// </list>
 /// </summary>
 internal static class ScreenCapture
 {
-    private const int Width = 1280;
-    private const int Height = 800;
+    /// <summary>
+    /// <c>TOPST_SHOTS_SIZE=1120x680</c>: the pictures at another window size, to see a screen in a small window (1120 × 680
+    /// is the smallest the window gets). 1280 × 800, the window at its first start, when unset.
+    /// </summary>
+    private static readonly (int Width, int Height) WindowSize =
+        Environment.GetEnvironmentVariable("TOPST_SHOTS_SIZE")?.Split('x') is [var w, var h]
+        && int.TryParse(w, out var width) && int.TryParse(h, out var height) && width is >= 1120 and <= 3840 && height is >= 680 and <= 2160
+            ? (width, height) : (1280, 800);
+    private static int Width => WindowSize.Width;
+    private static int Height => WindowSize.Height;
 
     /// <summary>
     /// <c>TOPST_SHOTS_SCALE=2</c>: the stills at twice the pixels (2560 × 1600, text drawn sharp, for a web page); frames
@@ -87,7 +98,19 @@ internal static class ScreenCapture
         public override string? PickFile(string title, string filter) => null;
         public override IReadOnlyList<string> PickImages() => [];
         public override string? PickFolder(string title, string? initial = null) => Folder;
-        public override bool Confirm(ConfirmRequest request) => true;
+
+        /// <summary>What a question is answered with; a capture that draws the dialog answers no once.</summary>
+        public bool Answer { get; set; } = true;
+
+        /// <summary>The questions asked, for a capture that draws the dialog (<see cref="SaveConfirm"/>).</summary>
+        public List<ConfirmRequest> Asked { get; } = [];
+
+        public override bool Confirm(ConfirmRequest request)
+        {
+            Asked.Add(request);
+            return Answer;
+        }
+
         public override void ShowInExplorer(string path) { }
         public override void OpenWithShell(string path) { }
         public override void OpenUrl(string url) { }
@@ -95,7 +118,11 @@ internal static class ScreenCapture
 
     public static async Task<int> RunAsync(string outDir, bool demo, string? model, string? forceOutput, string? prefix, string? projectId = null,
         string? checkModel = null, bool components = false, string? zooModel = null, string? board = null, string? boardVideo = null,
-        string? intro = null, string? update = null, string? boardUtilities = null, bool install = false, bool remove = false)
+        string? intro = null, string? update = null, string? boardUtilities = null, bool install = false, bool remove = false,
+        string? boardLibraries = null, string? librarySearch = null, string? libraryPut = null, string? libraryBuild = null, bool libraryRebuild = false,
+        bool installOrt = false, bool removeOrt = false, string? expectRoot = null, double? cancelOrtAfter = null,
+        double? cancelPythonAfter = null, bool boardOrt = false, string? boardStop = null, bool boardExport = false, string? boardSend = null,
+        string? lateSplit = null)
     {
         outDir = Path.GetFullPath(outDir);
         Directory.CreateDirectory(outDir);
@@ -109,14 +136,15 @@ internal static class ScreenCapture
             var workspace = Path.Combine(outDir, "_workspace");
             // the start-up animation plays over whatever an earlier capture left in the workspace (the guide: a real project)
             // a board utility downloaded by an earlier capture is used again (the second install of a test sends it from here)
-            if (model is null && projectId is null && checkModel is null && intro is null && (boardUtilities is null or "demo") && Directory.Exists(workspace))
+            if (model is null && projectId is null && checkModel is null && intro is null && (boardUtilities is null or "demo") && (boardLibraries is null or "demo") && Directory.Exists(workspace))
                 Directory.Delete(workspace, recursive: true);
             if (components && Environment.GetEnvironmentVariable(TopstToolkit.Core.Components.ComponentsRoot.EnvironmentVariable) is not { Length: > 0 })
                 throw new InvalidOperationException("--components installs for real: set TOPST_COMPONENTS_ROOT to a test folder first, never the user's own components folder.");
 
             // its own settings file: a capture never writes into the user's settings (the model zoo saves a consent)
             var services = AppServices.Create(workspace, Path.Combine(outDir, "_settings.json"));
-            services.Dialogs = new SilentDialogs();
+            // --build-source: the folder "pick a folder" answers with (④ 소스 폴더 고르기)
+            services.Dialogs = new SilentDialogs { Folder = libraryBuild is null ? null : Path.GetFullPath(libraryBuild) };
             if (demo)
                 SeedDemoProjects(services.Projects);
 
@@ -126,12 +154,20 @@ internal static class ScreenCapture
 
             if (model is not null)
                 return await RunModelAsync(shell, services, host, outDir, Path.GetFullPath(model), forceOutput, prefix ?? "run");
+            if (projectId is not null && board is not null && boardSend is not null)
+                return await BoardSendAsync(shell, services, host, outDir, projectId, board, boardSend, prefix ?? "board-send");
+            if (projectId is not null && board is not null && boardExport)
+                return await BoardExportAsync(shell, services, host, outDir, projectId, board, prefix ?? "board-export");
+            if (projectId is not null && board is not null && boardOrt)
+                return await BoardOrtAsync(shell, services, host, outDir, projectId, board, boardVideo is null ? null : Path.GetFullPath(boardVideo), prefix ?? "board-ort", boardStop);
             if (projectId is not null && board is not null)
                 return await BoardAsync(shell, services, host, outDir, projectId, board, boardVideo is null ? null : Path.GetFullPath(boardVideo), prefix ?? "board");
             if (projectId is not null)
                 return await ReopenAsync(shell, services, host, outDir, projectId, prefix ?? projectId);
             if (checkModel is not null)
                 return await CheckModelAsync(shell, host, outDir, Path.GetFullPath(checkModel), prefix ?? "check");
+            if (lateSplit is not null)
+                return await LateSplitAsync(shell, services, host, outDir, Path.GetFullPath(lateSplit), prefix ?? "late-split");
             if (components)
                 return await ComponentsAsync(shell, services, host, outDir, prefix ?? "components");
             if (zooModel is not null)
@@ -141,7 +177,11 @@ internal static class ScreenCapture
             if (boardUtilities == "demo")
                 return await BoardUtilitiesDemoAsync(shell, host, outDir, prefix ?? "utilities");
             if (boardUtilities is not null)
-                return await BoardUtilitiesAsync(shell, host, outDir, boardUtilities, install, remove, prefix ?? "utilities");
+                return await BoardUtilitiesAsync(shell, host, outDir, boardUtilities, install, remove, prefix ?? "utilities", installOrt, removeOrt, expectRoot, cancelOrtAfter, cancelPythonAfter);
+            if (boardLibraries == "demo")
+                return await BoardLibrariesDemoAsync(shell, host, outDir, prefix ?? "libraries");
+            if (boardLibraries is not null)
+                return await BoardLibrariesAsync(shell, host, outDir, boardLibraries, librarySearch, libraryPut, libraryBuild, libraryRebuild, remove, prefix ?? "libraries");
 
             // --demo --intro 0.25,1.2,...: the start-up animation stopped at those seconds, over the demo home screen
             if (intro is not null)
@@ -161,6 +201,16 @@ internal static class ScreenCapture
 
             shell.Home.Refresh();
             Save(host, Path.Combine(outDir, "01-home.png"));
+            var silent = (SilentDialogs)services.Dialogs;
+            // the question before a project goes, as the window shows it (Dialogs\ConfirmWindow), answered no
+            if (shell.Home.Recent.FirstOrDefault() is { } asked)
+            {
+                silent.Answer = false;
+                shell.Home.DeleteCommand.Execute(asked);
+                silent.Answer = true;
+                if (silent.Asked.LastOrDefault() is { } question)
+                    SaveConfirm(host, question, Path.Combine(outDir, "01-home-delete.png"));
+            }
             if (shell.Home.Recent.FirstOrDefault() is { } first)
             {
                 shell.OpenProject(first.File);
@@ -174,6 +224,17 @@ internal static class ScreenCapture
                 shell.NavigateCommand.Execute(shell.SettingsItem);
                 await Settle(shell);
                 Save(host, Path.Combine(outDir, $"{n++:00}-settings.png"));
+                // the question before the model of a built project is changed: a dialog without a red button
+                shell.NavigateTo("model");
+                await Settle(shell);
+                if (shell.CurrentPage is ModelStepViewModel modelStep && first.File.Headline.IsBuilt)
+                {
+                    silent.Answer = false;
+                    await modelStep.ImportAsync(@"D:\모델\yolov8n.onnx");
+                    silent.Answer = true;
+                    if (silent.Asked.LastOrDefault() is { Danger: false } question)
+                        SaveConfirm(host, question, Path.Combine(outDir, $"{n++:00}-model-change.png"));
+                }
                 shell.NavigateTo("check");
                 Save(host, Path.Combine(outDir, $"{n:00}-check.png"));
             }
@@ -209,8 +270,22 @@ internal static class ScreenCapture
         Note($"model     : error=[{modelPage.Error}] notes=[{string.Join(" | ", modelPage.Notes)}]");
         Save(host, Shot("11-model"));
 
+        // 실행 방법 (mockup-run-way): a model that runs only with ONNX Runtime gets the yes the screen asks for; with
+        // TOPST_SHOTS_WAY=ort a model that runs both ways is switched to ONNX Runtime
+        if (modelPage.ShowAcceptOrt)
+            await modelPage.AcceptOrtCommand.ExecuteAsync(null);
+        else if (Environment.GetEnvironmentVariable("TOPST_SHOTS_WAY") == RunWays.Ort && modelPage.ShowWays && !modelPage.IsOrt)
+            modelPage.IsOrt = true;
+        if (modelPage.ShowWays)
+        {
+            Note($"run way   : {RunWays.Of(project.Model)} · caption [{modelPage.WaysCaption}] · next [{modelPage.WaysNextNote}]");
+            Save(host, Shot("12-model-way"));
+        }
+
         // 2 설정
         shell.NavigateTo("config");
+        if (shell.CurrentPage is ConfigViewModel config)
+            Note($"config    : task {project.Task} · kind locked {!config.CanChangeKind} · note [{config.KindNote}] · side [{config.GuessTitle}]");
         Save(host, Shot("20-config"));
         if (forceOutput is not null)
         {
@@ -307,6 +382,9 @@ internal static class ScreenCapture
         // 7 내보내기
         shell.NavigateTo("export");
         var export = (ExportViewModel)shell.CurrentPage!;
+        Note($"export    : ways [{export.WaysText}] · caption [{export.WaysCaption}] · folder unavailable [{export.BoardFolderUnavailable}] · ort commands {export.IsOrtCommands} · slow [{export.SlowText}]");
+        foreach (var row in export.Contents)
+            Note($"            {row.Label}: {row.Value}");
         Save(host, Shot("70-export"));   // with the default place (내 문서\TOPST Toolkit\내보내기, TOPST_SAVE_ROOT in captures)
         export.Destination = Path.Combine(outDir, "_export");
         await export.ExportCommand.ExecuteAsync(null);
@@ -319,6 +397,157 @@ internal static class ScreenCapture
         Save(host, Shot("90-home"));
         Note("done");
         return 0;
+    }
+
+    /// <summary>
+    /// A split model in a project from before the split was found (the user's yolo26n, 2026-12-08): the model is in whole
+    /// while the check says split, and the yes to ONNX Runtime may be given already. Such a model does not go on until its
+    /// NPU part is cut: [ONNX Runtime으로 진행] cuts it, so does [다시 점검], and the build then makes the model (design §11).
+    /// Writes <c>&lt;prefix&gt;.txt</c> with a "good"/"WRONG" line per check and "ok" or "NOT ok" last.
+    /// <c>TOPST_SHOTS_BUILD=0</c> leaves the build out (the pictures of step 1 at another window size).
+    /// </summary>
+    private static async Task<int> LateSplitAsync(ShellViewModel shell, AppServices services, ShellHost host, string outDir, string model, string prefix)
+    {
+        var log = new StringBuilder();
+        var wrong = 0;
+        void Note(string line)
+        {
+            log.AppendLine(line);
+            File.WriteAllText(Path.Combine(outDir, prefix + ".txt"), log.ToString(), new UTF8Encoding(false));
+        }
+        void Expect(bool ok, string what)
+        {
+            if (!ok)
+                wrong++;
+            Note((ok ? "good : " : "WRONG: ") + what);
+        }
+        string Shot(string name) => Path.Combine(outDir, $"{prefix}-{name}.png");
+        var withBuild = Environment.GetEnvironmentVariable("TOPST_SHOTS_BUILD") != "0";
+
+        shell.StartNewProject();
+        var page = (ModelStepViewModel)shell.CurrentPage!;
+        await page.ImportAsync(model);
+        var project = shell.Project!;
+        var importer = new ModelImporter(services.Projects, services.Engine);
+        var nodes = project.Model?.Check?.Proposal?.Nodes ?? [];
+        bool CutAtCheck(ProjectModel m) => m.Cut is { Split: true, By: "app" } c && c.Nodes.ToHashSet(StringComparer.Ordinal).SetEquals(nodes);
+        void State(string label)
+        {
+            var m = project.Model!;
+            Note($"{label,-10}: staged {m.Staged} · cut {(m.Cut is { } c ? $"by {c.By} split {c.Split} [{string.Join(", ", c.Nodes)}]" : "none")} · preset {project.Preset} · way {RunWays.Of(m)} (picked {m.RunWay})");
+            Note($"            needs cut {RunWays.NeedsSplitCut(m)} · needs way {m.NeedsWay} · ready {m.IsReady} · built {project.Headline.IsBuilt} · step 1 {shell.Steps[0].State} · step 2 open {shell.Steps[1].IsEnabled} · build {shell.BuildCommand.CanExecute(null)}");
+            Note($"            card: accept {page.ShowAcceptOrt} · caption [{page.WaysCaption}] · next [{page.WaysNextNote}]");
+            Note($"            error [{page.Error}] · notes [{string.Join(" | ", page.Notes)}]");
+        }
+        // the project as the user's was: the model in whole and the check split (a build record kept when asked)
+        async Task MakeOld(string? way, bool keepBuild)
+        {
+            var headline = project.Headline;
+            var steps = project.Steps.ToList();
+            await importer.CutAsync(project, []);
+            project.Model!.RunWay = way;
+            if (keepBuild)
+            {
+                project.Headline = headline;
+                foreach (var (key, step) in steps)
+                    project.Steps[key] = step;
+            }
+            services.Projects.Save(project);
+            page.OnShown();
+            shell.OnProjectChanged();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        }
+        // the way card's buttons and the line beside them, below the fold of a small window: the left column at its end
+        async Task SaveEnd(string name)
+        {
+            if (FindWhere<System.Windows.Controls.ScrollViewer>(host, s => System.Windows.Controls.Grid.GetColumn(s) == 0 && s.ScrollableHeight > 0) is not { } main)
+                return;
+            main.ScrollToEnd();
+            await Settle(shell);
+            Save(host, Shot(name));
+            main.ScrollToHome();
+            await Settle(shell);
+        }
+
+        Note($"project   : {project.Id} · {project.Name} · check {project.Model?.Check?.Outcome} · proposal [{string.Join(", ", nodes)}]");
+        State("imported");
+        Expect(project.Model is { } brought && CutAtCheck(brought) && !RunWays.NeedsSplitCut(brought), "a split model is cut on the way in, as before");
+
+        // ① the user's project: the model in whole, the check split, the yes given — nothing goes on, the card asks again
+        await MakeOld(RunWays.Ort, keepBuild: false);
+        State("old");
+        var old = project.Model!;
+        Expect(old.Cut is null && RunWays.NeedsSplitCut(old) && old.NeedsWay && !old.IsReady && RunWays.Of(old) is null, "the old project does not go on while its NPU part is not cut");
+        Expect(!shell.Steps[1].IsEnabled && !shell.BuildCommand.CanExecute(null), "steps 2-7 and [빌드] are closed");
+        Expect(page.ShowAcceptOrt && page.WaysCaption.Contains("아직 떼어 내지 않았어요") && page.WaysNextNote.StartsWith("누르면"), "the card asks for the yes again and says that it cuts first");
+        Save(host, Shot("1-old"));
+        await SaveEnd("1b-old-end");
+        // a build anyway (the CLI, or anything else that builds) stops before the toolkit gets the whole model
+        if (services.Engine is { } engine)
+        {
+            var refused = await new ProjectBuilder(engine, services.Projects).BuildAsync(project);
+            Note($"builder   : error [{refused.Error?.Title}] [{refused.Error?.Detail}] stage {refused.FailedStage}");
+            Expect(refused.Error is { } e && e.Title.Contains("떼어 내지 않았어요") && refused.FailedStage == BuildStage.Compatibility && !project.Headline.IsBuilt,
+                "the build stops at once and says what to press");
+        }
+
+        // ② [ONNX Runtime으로 진행]: the NPU part is cut first, then the way is ONNX Runtime
+        await page.AcceptOrtCommand.ExecuteAsync(null);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        State("yes");
+        var yes = project.Model!;
+        Expect(CutAtCheck(yes) && !RunWays.NeedsSplitCut(yes), "the yes cut the NPU part at the check's operators");
+        Expect(RunWays.Of(yes) == RunWays.Ort && yes.IsReady && project.Preset == "generic-unknown", "ONNX Runtime is the way, the settings are a split model's (기타)");
+        Expect(shell.Steps[1].IsEnabled && shell.BuildCommand.CanExecute(null) && page.Error.Length == 0, "steps 2-7 and [빌드] are open");
+        Save(host, Shot("2-yes"));
+
+        if (withBuild)
+        {
+            // ③ the build: the NPU part and the ONNX Runtime model
+            shell.NavigateTo("build");
+            await Settle(shell);
+            var build = shell.Build!;
+            await shell.BuildCommand.ExecuteAsync(null);
+            await Settle(shell);
+            Note($"build     : {build.StatusText} · {build.TimeText} · error [{build.ErrorTitle}] [{build.ErrorDetail}]");
+            foreach (var stage in build.Stages)
+                Note($"            {stage.Name,-12} {stage.ChipText,-6} {stage.TimeText,-6} {stage.Detail}");
+            var ortMade = project.Steps.TryGetValue(ProjectBuilder.OrtStep, out var made) && made.Status == "done";
+            Expect(project.Headline.IsBuilt && string.IsNullOrEmpty(build.ErrorTitle) && ortMade, "the build made the NPU part and the ONNX Runtime model");
+            Save(host, Shot("3-build"));
+
+            // ④ [다시 점검] on a project cut as the check says: nothing is cut again, the build stays
+            shell.NavigateTo("model");
+            await Settle(shell);
+            page = (ModelStepViewModel)shell.CurrentPage!;
+            var staged = project.Model!.Staged;
+            await page.RecheckCommand.ExecuteAsync(null);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            State("recheck");
+            Expect(project.Model!.Staged == staged && CutAtCheck(project.Model) && project.Headline.IsBuilt && RunWays.Of(project.Model) == RunWays.Ort && page.Notes.Count == 0,
+                "[다시 점검] keeps a cut that matches the check, and the build");
+        }
+
+        // ⑤ [다시 점검] on the old project (built whole once, no yes yet): the NPU part is cut right away, the build is gone
+        await MakeOld(null, keepBuild: withBuild);
+        State("old again");
+        await page.RecheckCommand.ExecuteAsync(null);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        State("rechecked");
+        var rechecked = project.Model!;
+        Expect(CutAtCheck(rechecked) && !RunWays.NeedsSplitCut(rechecked) && project.Preset == "generic-unknown", "[다시 점검] cut the NPU part right away");
+        Expect(!project.Headline.IsBuilt && (!withBuild || page.Notes.Any(n => n.Contains("다시 빌드해 주세요"))), "the earlier build no longer counts, and the note says so");
+        Expect(page.ShowAcceptOrt && page.WaysNextNote == "정하기 전에는 다음 단계로 갈 수 없습니다" && !shell.BuildCommand.CanExecute(null), "the card asks for the yes as for a model brought in split");
+        Save(host, Shot("4-rechecked"));
+        await SaveEnd("4b-rechecked-end");
+        await page.AcceptOrtCommand.ExecuteAsync(null);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        State("yes again");
+        Expect(project.Model!.Staged == rechecked.Staged && RunWays.Of(project.Model) == RunWays.Ort && shell.BuildCommand.CanExecute(null), "the yes then only picks the way");
+        Save(host, Shot("5-yes-again"));
+
+        Note(wrong == 0 ? "ok" : $"NOT ok ({wrong})");
+        return wrong == 0 ? 0 : 2;
     }
 
     /// <summary>Check first: step 1 right after a model came in, and the graph where the cut is seen and chosen.</summary>
@@ -347,7 +576,39 @@ internal static class ScreenCapture
         Note($"            guess [{page.GuessTitle}] [{page.GuessReason}] error [{page.Error}] notes [{string.Join(" | ", page.Notes)}]");
         Note($"            after [{string.Join(" | ", page.After.Select(f => f.Label + "=" + f.Value))}] bad [{string.Join(" | ", page.BadLayers.Select(b => b.Type + ": " + b.Reason))}]");
         Note($"            file [{page.FileName} · {page.FileSummary}] origin [{page.FileOrigin}] bad list shown {page.HasBadLayers}");
+        void Ways(string label)
+        {
+            Note($"{label,-10}: shown {page.ShowWays} caption [{page.WaysCaption}] note [{page.WaysNote}] way {RunWays.Of(project.Model)} (picked {project.Model?.RunWay}, recommended {(project.Model is { } m ? RunWays.Recommended(m) : null)})");
+            Note($"            basic {page.IsBasic}/{page.CanChooseBasic} [{page.BasicBadge}] [{page.BasicText}] lines [{string.Join(" | ", page.BasicLines.Select(l => l.Label + "=" + l.Value))}]");
+            Note($"            ort {page.IsOrt} [{page.OrtBadge}] offer {page.OrtIsOffer} [{page.OrtText}] lines [{string.Join(" | ", page.OrtLines.Select(l => l.Label + "=" + l.Value))}] slow [{page.OrtSlowText}]");
+            Note($"            next {page.CanGoNext} [{page.NextText}] [{page.WaysNextNote}] accept {page.ShowAcceptOrt} title graph {page.ShowTitleGraph} [{page.GraphButtonText}]");
+            Note($"            guess [{page.GuessTitle}] [{page.GuessReason}] after [{page.AfterTitle}: {string.Join(" | ", page.After.Select(f => f.Label + "=" + f.Value + (f.Sub.Length > 0 ? " (" + f.Sub + ")" : "")))}]");
+            Note($"            ort facts [{string.Join(" | ", page.OrtFacts.Select(f => f.Label + "=" + f.Value + (f.Sub.Length > 0 ? " (" + f.Sub + ")" : "")))}] changes {page.Changes.Count} bad list {page.HasBadLayers} [{page.BadLayersTitle}]");
+            Note($"            compare [{page.CompareTitle}] [{page.CompareText}] [{string.Join(" | ", page.Compare.Select(f => f.Label + "=" + f.Value))}] [{page.CompareNote}] slow [{page.SlowTitle}] [{page.SlowText}]");
+            Note($"            board note {page.ShowBoardNote} {page.BoardNoteKind} [{page.BoardNoteText}] · caption [{shell.ProjectCaption}] · step 1 {shell.Steps[0].State} · step 2 open {shell.Steps[1].IsEnabled} · build {shell.BuildCommand.CanExecute(null)}");
+        }
+        Ways("ways");
         Save(host, Shot("1-model"));
+        if (page.ShowWays)
+        {
+            // the other way as the user picks it (for a split model: the yes to ONNX Runtime), then back
+            var first = RunWays.Of(project.Model);
+            if (page.ShowAcceptOrt)
+                await page.AcceptOrtCommand.ExecuteAsync(null);
+            else if (page.IsBasic)
+                page.IsOrt = true;
+            else
+                page.IsBasic = true;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Ways("picked");
+            Save(host, Shot("1b-model-way"));
+            if (first == RunWays.Basic)
+                page.IsBasic = true;
+            else if (first == RunWays.Ort)
+                page.IsOrt = true;
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Note($"back      : way {RunWays.Of(project.Model)} (picked {project.Model?.RunWay})");
+        }
         if (!page.CanOpenGraph)
         {
             Note("no graph for this model");
@@ -469,6 +730,29 @@ internal static class ScreenCapture
             shell.NavigateCommand.Execute(step);
             await Settle(shell);
             Save(host, Shot("open-" + step.Key));
+            // TOPST_SHOTS_EXPORT=ort: 7 내보내기 with the model for ONNX Runtime picked as well, written for real into
+            // <out>\_export, and what the page shows afterwards (design §11 "ONNX Runtime으로 쓰기")
+            if (shell.CurrentPage is ExportViewModel { CanExport: true } export && Environment.GetEnvironmentVariable("TOPST_SHOTS_EXPORT") == "ort")
+            {
+                var notes = new StringBuilder($"can pick ort={export.CanPickOrt} [{export.OrtUnavailable}]\n");
+                export.WithOrtModel = true;
+                Save(host, Shot("open-export-ort"));
+                export.IsOrtCommands = true;
+                Save(host, Shot("open-export-ort-commands"));
+                export.Destination = Path.Combine(outDir, "_export");
+                await export.ExportCommand.ExecuteAsync(null);
+                notes.Append($"{export.ResultPath} · {export.ResultSummary} · error=[{export.Error}] · {string.Join(" · ", export.ResultFacts.Select(f => f.Label + "=" + f.Value))}\n");
+                notes.Append($"snippet=[{export.OrtSnippet}]\nio=[{string.Join(" | ", export.OrtIo.Select(r => r.Kind + " " + r.Name + " " + r.Text + r.Detail))}]\nhelp=[{export.OrtInputHelp}]\n");
+                Save(host, Shot("open-export-ort-done"));
+                export.WithBoardFolder = false;
+                notes.Append($"only ort: ways=[{export.WaysText}] contents=[{string.Join(" | ", export.Contents.Select(f => f.Label.Trim()))}]\n");
+                Save(host, Shot("open-export-ort-only"));
+                export.WithOrtModel = false;
+                notes.Append($"nothing picked: can export={export.CanExport} ways=[{export.WaysText}]\n");
+                Save(host, Shot("open-export-none"));
+                export.WithBoardFolder = true;
+                File.WriteAllText(Path.Combine(outDir, prefix + "-export.txt"), notes.ToString());
+            }
             if (shell.CurrentPage is ResultViewModel { HasFp32: true } result)
             {
                 result.IsBoth = true;
@@ -842,11 +1126,760 @@ internal static class ScreenCapture
         return 0;
     }
 
+    /// <summary>
+    /// <c>--project &lt;id&gt; --board &lt;address&gt; --board-send &lt;/tmp/folder&gt;</c>: [보드로 보내기] of 7 내보내기 with the
+    /// real board, into a folder under /tmp only (the capture refuses any other place: the user's home on the board is
+    /// where the app sends for real, and a test does not write there). Without a board (no button), with it (the button
+    /// and its line), the folder of the card sent and checked on the board file by file (SHA-256), sent again over a
+    /// changed file and next to a file of the board's own (the changed one is replaced, the other stays), the other
+    /// way's folder when the project has both, the connection ending (no button), and the test's folder removed from
+    /// the board at the end. Writes <c>&lt;prefix&gt;.txt</c>, its last line "ok" or "NOT ok".
+    /// </summary>
+    private static async Task<int> BoardSendAsync(ShellViewModel shell, AppServices services, ShellHost host, string outDir, string projectId,
+        string boardHost, string into, string prefix)
+    {
+        if (!into.StartsWith("/tmp/", StringComparison.Ordinal) || into.TrimEnd('/').Length <= "/tmp".Length || into.Contains("..", StringComparison.Ordinal)
+            || into.Contains('\'') || into.Contains(' '))
+            throw new ArgumentException("--board-send sends into a folder under /tmp/ only", nameof(into));
+        into = into.TrimEnd('/');
+        string Shot(string name) => Path.Combine(outDir, $"{prefix}-{name}.png");
+        var log = new List<string>();
+        var good = true;
+        var board = shell.Board;
+        var cleaned = false;
+        void Check(string what, bool holds)
+        {
+            log.Add((holds ? "good: " : "WRONG: ") + what);
+            good &= holds;
+        }
+        async Task CleanAsync()
+        {
+            if (cleaned || board.Ssh is not { } ssh)
+                return;
+            try
+            {
+                var gone = await ssh.RunAsync($"rm -rf {SshClient.Quote(into)} && test ! -e {SshClient.Quote(into)} && echo gone");
+                log.Add("board cleaned: " + gone.StdOut.Trim());
+                cleaned = gone.StdOut.Contains("gone", StringComparison.Ordinal);
+                Check("the test's folder is gone from the board", cleaned);
+            }
+            catch (BoardException e)
+            {
+                Check("the test's folder is gone from the board: " + e.Message, false);
+            }
+        }
+        async Task<int> End()
+        {
+            await CleanAsync();
+            shell.FlushLog();
+            log.AddRange(shell.Log.Select(l => "log: " + l.Text));
+            if (board.IsConnected)
+                await board.DisconnectAsync();
+            log.Add(good ? "ok" : "NOT ok");
+            File.WriteAllLines(Path.Combine(outDir, prefix + ".txt"), log);
+            return good ? 0 : 1;
+        }
+        // the files of a folder on the PC are on the board, byte for byte (the board may have more)
+        async Task<bool> SameOnBoard(string local, string remote)
+        {
+            var mine = Directory.EnumerateFiles(local, "*", SearchOption.AllDirectories).ToDictionary(
+                f => "./" + Path.GetRelativePath(local, f).Replace('\\', '/'),
+                f => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f))).ToLowerInvariant(), StringComparer.Ordinal);
+            var listed = await board.Ssh!.RunAsync($"cd {SshClient.Quote(remote)} && find . -type f -exec sha256sum {{}} +");
+            var theirs = listed.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(l => l.Split("  ", 2)).Where(p => p.Length == 2).ToDictionary(p => p[1].Trim(), p => p[0].Trim(), StringComparer.Ordinal);
+            var missing = mine.Where(m => !theirs.TryGetValue(m.Key, out var hash) || hash != m.Value).Select(m => m.Key).ToList();
+            log.Add($"  {remote}: {mine.Count} files of the PC, {theirs.Count} on the board" + (missing.Count > 0 ? ", not the same: " + string.Join(", ", missing) : ""));
+            return mine.Count > 0 && missing.Count == 0;
+        }
+
+        var project = services.Projects.Load(projectId) ?? throw new FileNotFoundException("no such project in the capture workspace", projectId);
+        shell.OpenProject(project);
+        shell.NavigateTo("export");
+        await Settle(shell);
+        if (shell.CurrentPage is not ExportViewModel export)
+        {
+            Check("7 내보내기 opens for this project", false);
+            return await End();
+        }
+        export.SendInto = into;
+        export.Destination = Path.Combine(outDir, "_export");
+        string State() => $"connected={export.BoardConnected} can send={export.CanSend} ort commands={export.IsOrtCommands} note=[{export.SendNote}] " +
+                          $"sent=[{export.SentText}] [{export.SentDetail}] error=[{export.SendError}] export error=[{export.Error}]";
+
+        // 1: no board, no button
+        Save(host, Shot("1-no-board"));
+        log.Add("no board: " + State());
+        Check("without a board there is no button", !export.BoardConnected && !export.CanSend);
+
+        // 2: a board connected while the page shows: the button and what it does
+        try
+        {
+            await board.ConnectAsync(new BoardTarget(boardHost));
+        }
+        catch (BoardException e)
+        {
+            log.Add("connect: " + e.Message);
+        }
+        if (!board.IsConnected)
+        {
+            Check("the board answers (nothing more done)", false);
+            return await End();
+        }
+        await Settle(shell);
+        Save(host, Shot("2-connected"));
+        log.Add("connected: " + State());
+        Check("with a board the button shows and can be pressed, its line says where", export.BoardConnected && export.CanSend && export.SendNote.Contains(into + "에"));
+
+        // 3: the folder of the card goes to the board
+        async Task<bool> SendAndCheck(string name)
+        {
+            var folder = export.IsOrtCommands ? BoardPackager.OrtFolder : export.BoardFolderName;
+            await export.SendToBoardCommand.ExecuteAsync(null);
+            await Settle(shell);
+            Save(host, Shot(name));
+            log.Add($"{name}: " + State());
+            var remote = into + "/" + folder;
+            Check($"{folder}: the line says where it went", export.SentText == "보냈어요 · " + remote && export.SendError.Length == 0 && !export.IsBusy);
+            var same = export.ResultPath.Length > 0 && await SameOnBoard(Path.Combine(export.ResultPath, folder), remote);
+            Check($"{folder}: every file on the board is the PC's", same);
+            return same;
+        }
+        if (!await SendAndCheck("3-sent"))
+            return await End();
+
+        // 4: again, over a changed file and next to a file of the board's own: the one is replaced, the other stays
+        var shown = into + "/" + (export.IsOrtCommands ? BoardPackager.OrtFolder : export.BoardFolderName);
+        var first = Directory.EnumerateFiles(Path.Combine(export.ResultPath, Path.GetFileName(shown))).Select(Path.GetFileName).Order(StringComparer.Ordinal).First()!;
+        await board.Ssh!.RunAsync($"echo changed > {SshClient.Quote(shown + "/" + first)} && echo mine > {SshClient.Quote(shown + "/board-own.txt")}");
+        await SendAndCheck("4-sent-again");
+        var own = await board.Ssh!.RunAsync($"cat {SshClient.Quote(shown + "/board-own.txt")}");
+        Check("a file of the board's own in that folder stays", own.StdOut.Trim() == "mine");
+
+        // 5: the other way's folder, when the project has both
+        if (export.CanPickBoardFolder && export.CanPickOrt)
+        {
+            var wasOrt = export.IsOrtCommands;
+            (export.WithBoardFolder, export.WithOrtModel) = (true, true);
+            export.IsOrtCommands = !wasOrt;
+            await Settle(shell);
+            Check("another folder shown: what was said of the last one goes", export.SentText.Length == 0);
+            await SendAndCheck("5-other-way");
+        }
+        else
+            log.Add("one way only for this project: no second folder");
+
+        // 6: the connection ends while the page shows: no button, nothing said of a send
+        await CleanAsync();
+        await board.DisconnectAsync();
+        await Settle(shell);
+        Save(host, Shot("6-disconnected"));
+        log.Add("disconnected: " + State());
+        Check("without the connection the button goes", !export.BoardConnected && !export.CanSend && export.SentText.Length == 0);
+        return await End();
+    }
+
+    /// <summary>
+    /// <c>--project &lt;id&gt; --board &lt;address&gt; --board-export</c>: the line of 7 내보내기 about the connected board,
+    /// under the ONNX Runtime commands (docs/mockups/mockup-onnxruntime.html ①: "연결된 보드(…)에 ONNX Runtime이 없어요.
+    /// 보드 › 유틸리티에서 설치"), with the real board. Without a board (what any board needs, and the link: the board
+    /// page asks to connect first and shows 유틸리티 right after), with the board (what it has), a board without ONNX
+    /// Runtime (made up inside the app: nothing on the board changes) and its link, after the connection ended, and a
+    /// connection nobody asked yet (the page asks the board itself). It only reads the board: nothing is put on it and
+    /// nothing runs on its NPU. Writes <c>&lt;prefix&gt;.txt</c>, its last line "ok" or "NOT ok".
+    /// </summary>
+    private static async Task<int> BoardExportAsync(ShellViewModel shell, AppServices services, ShellHost host, string outDir, string projectId,
+        string boardHost, string prefix)
+    {
+        string Shot(string name) => Path.Combine(outDir, $"{prefix}-{name}.png");
+        var log = new List<string>();
+        var good = true;
+        var board = shell.Board;
+        void Check(string what, bool holds)
+        {
+            log.Add((holds ? "good: " : "WRONG: ") + what);
+            good &= holds;
+        }
+        async Task<int> End()
+        {
+            shell.FlushLog();
+            log.AddRange(shell.Log.Select(l => "log: " + l.Text));
+            if (board.IsConnected)
+                await board.DisconnectAsync();
+            log.Add(good ? "ok" : "NOT ok");
+            File.WriteAllLines(Path.Combine(outDir, prefix + ".txt"), log);
+            return good ? 0 : 1;
+        }
+
+        var project = services.Projects.Load(projectId) ?? throw new FileNotFoundException("no such project in the capture workspace", projectId);
+        shell.OpenProject(project);
+        shell.NavigateTo("export");
+        await Settle(shell);
+        if (shell.CurrentPage is not ExportViewModel export)
+        {
+            Check("7 내보내기 opens for this project", false);
+            return await End();
+        }
+        string Note() => $"kind={export.BoardNoteKind} text=[{export.BoardNoteText}] link=[{export.BoardNoteLink}] ort commands={export.IsOrtCommands} · " +
+                         $"board=[{(board.IsConnected ? board.Name : "none")}] knows=[{(board.Ort is { } o ? $"usable={o.Usable} version={o.Version}" : "nothing")}]";
+        OrtBoardNoteKind KindFor(BoardOrtState state) => !state.Usable ? OrtBoardNoteKind.Missing : state.Auto ? OrtBoardNoteKind.Ready : OrtBoardNoteKind.Outdated;
+
+        // 1: as the page opens: the commands for the board folder, nothing about ONNX Runtime
+        Save(host, Shot("1-folder"));
+        log.Add($"opened: can export={export.CanExport} can pick ort={export.CanPickOrt} [{export.OrtUnavailable}] folder={export.WithBoardFolder} ort={export.WithOrtModel} · " + Note());
+        if (!export.CanPickOrt)
+        {
+            Check("this project has a model for ONNX Runtime (nothing more done)", false);
+            return await End();
+        }
+
+        // 2: ticking "ONNX Runtime용 모델" turns the card to its commands; under them what any board needs, and the way to 유틸리티
+        export.WithOrtModel = true;
+        await Settle(shell);
+        Save(host, Shot("2-no-board"));
+        log.Add("ticked, no board: " + Note());
+        Check("ticking the ONNX Runtime way shows its commands", export.IsOrtCommands);
+        Check("without a board the line says what any board needs and leads to 유틸리티",
+            export.BoardNoteKind == OrtBoardNoteKind.Needs && export.BoardNoteText == OrtExample.BoardNeeds && export.BoardNoteLink == OrtBoardNote.UtilitiesLink);
+
+        // 3: the link without a board: the board page, which asks to connect first
+        export.OpenBoardUtilitiesCommand.Execute(null);
+        await Settle(shell);
+        Save(host, Shot("3-connect-first"));
+        if (shell.CurrentPage is not BoardViewModel page)
+        {
+            Check("the link opens the board page", false);
+            return await End();
+        }
+        log.Add($"link, no board: connected={page.IsConnected} status tab={page.IsStatusTab} utilities tab={page.IsUtilitiesTab}");
+
+        // 4: … and 유틸리티 right after the connection
+        page.Host = boardHost;
+        await page.ConnectCommand.ExecuteAsync(null);
+        log.Add($"connect: connected={page.IsConnected} error=[{page.ConnectError}] runner={board.Agent?.RunnerVersion} name=[{board.Name}]");
+        if (!page.IsConnected)
+        {
+            Check("the board answers (nothing more done)", false);
+            return await End();
+        }
+        await page.Utilities.Ready;
+        await Settle(shell);
+        Save(host, Shot("4-utilities"));
+        var card = page.Utilities.Ort;
+        log.Add($"connected: status tab={page.IsStatusTab} utilities tab={page.IsUtilitiesTab} card={card.State} chip=[{card.ChipText}] title=[{card.Title}] · " + Note());
+        Check("유틸리티 shows right after the connection the link asked for", page.IsUtilitiesTab && !page.IsStatusTab);
+        var real = board.Ort;
+        Check("the connection keeps what the card read", real is not null && real.Usable == (card.State == UtilityCardState.Installed));
+        if (real is null)
+            return await End();
+
+        // 5: back on 7 내보내기 (from the tab most people are on): what this board has
+        page.IsStatusTab = true;
+        shell.NavigateTo("export");
+        await WaitUntil(() => export.BoardNoteKind != OrtBoardNoteKind.Needs, TimeSpan.FromSeconds(20));
+        await Settle(shell);
+        Save(host, Shot("5-board"));
+        log.Add("with the board: " + Note());
+        Check("the page is the one that was open before", ReferenceEquals(shell.CurrentPage, export));
+        Check("the line says what the connected board has, by its name",
+            export.BoardNoteKind == KindFor(real) && export.BoardNoteText.Contains($"({board.Name})") && export.HasBoardNoteLink == (KindFor(real) != OrtBoardNoteKind.Ready));
+
+        // 6: a board without ONNX Runtime, made up here (the board itself is not touched): the sentence of the mockup and the link
+        board.SetOrt(new BoardOrtState());
+        await Settle(shell);
+        Save(host, Shot("6-missing"));
+        log.Add("a board without it (made up): " + Note());
+        Check("a board without ONNX Runtime gets the sentence of the mockup and the link",
+            export.BoardNoteKind == OrtBoardNoteKind.Missing && export.BoardNoteText == $"연결된 보드({board.Name})에 ONNX Runtime이 없어요." && export.HasBoardNoteLink);
+        // the column of that card: where the two cards are taller than the page (the smallest window) it scrolls, so the
+        // last button can be reached
+        if (FindWhere<System.Windows.Controls.ScrollViewer>(host, s => s.Name == "Side") is { } side)
+        {
+            log.Add($"right column: cards {side.ExtentHeight:0} px in {side.ViewportHeight:0} px, it scrolls {side.ScrollableHeight:0} px");
+            if (side.ScrollableHeight > 0)
+            {
+                side.ScrollToEnd();
+                await Settle(shell);
+                Save(host, Shot("6b-missing-end"));
+                log.Add($"right column at its end: {side.VerticalOffset:0} of {side.ScrollableHeight:0} px");
+                side.ScrollToHome();
+                await Settle(shell);
+            }
+        }
+        else
+            Check("the right column of 7 내보내기 is there", false);
+
+        // 7: the link with a board: 유틸리티, which reads the board (so what is true comes back)
+        export.OpenBoardUtilitiesCommand.Execute(null);
+        await page.Utilities.Ready;
+        await Settle(shell);
+        Save(host, Shot("7-utilities-again"));
+        log.Add($"link, with the board: page={shell.CurrentPage?.GetType().Name} utilities tab={page.IsUtilitiesTab} card={card.State} · " + Note());
+        Check("the link opens 유틸리티 of the connected board", ReferenceEquals(shell.CurrentPage, page) && page.IsUtilitiesTab);
+        Check("유틸리티 read the board and the connection follows", board.Ort is { } read && read.Usable == real.Usable && read.Version == real.Version);
+
+        // 8: the link once more, 유틸리티 showing already: it is read again (once), and the line on the way back is the true one
+        shell.NavigateTo("export");
+        await Settle(shell);
+        log.Add("back: " + Note());
+        Check("the line follows what 유틸리티 read", export.BoardNoteKind == KindFor(real));
+        board.SetOrt(new BoardOrtState());
+        export.OpenBoardUtilitiesCommand.Execute(null);
+        await page.Utilities.Ready;
+        await Settle(shell);
+        Check("the link with 유틸리티 showing already reads the board again", page.IsUtilitiesTab && board.Ort is { } reread && reread.Usable == real.Usable);
+        shell.NavigateTo("export");
+        await Settle(shell);
+        log.Add("back again: " + Note());
+        Check("… and the line is the true one again", export.BoardNoteKind == KindFor(real));
+
+        // 9: the connection ends while the page shows: nothing is known of a board any more
+        await board.DisconnectAsync();
+        await Settle(shell);
+        Save(host, Shot("8-disconnected"));
+        log.Add("disconnected: " + Note());
+        Check("without the connection the line is the one for any board again", export.BoardNoteKind == OrtBoardNoteKind.Needs && export.HasBoardNoteLink);
+
+        // 10: a connection nobody asked yet (the board page did not make it): the page asks the board itself
+        shell.NavigateTo("home");
+        try
+        {
+            await board.ConnectAsync(new BoardTarget(boardHost, page.User.Trim() is { Length: > 0 } user ? user : "root"));
+        }
+        catch (BoardException e)
+        {
+            log.Add("second connection: " + e.Message);
+        }
+        Check("connected again, and nobody asked this connection yet", board.IsConnected && board.Ort is null);
+        shell.NavigateTo("export");
+        await WaitUntil(() => export.BoardNoteKind != OrtBoardNoteKind.Needs, TimeSpan.FromSeconds(20));
+        await Settle(shell);
+        Save(host, Shot("9-asked"));
+        log.Add("the page asked: " + Note());
+        Check("the page asked the board and says what it has", board.Ort is not null && export.BoardNoteKind == KindFor(real));
+
+        // 11: the commands for the board folder say nothing of ONNX Runtime; without that way ticked they are the only ones
+        export.IsOrtCommands = false;
+        await Settle(shell);
+        Save(host, Shot("10-folder-commands"));
+        export.WithOrtModel = false;
+        Check("without the ONNX Runtime way the card shows the board folder's commands", !export.IsOrtCommands);
+        export.WithOrtModel = true;
+        Check("… and ticking it again shows its commands with the board's line", export.IsOrtCommands && export.BoardNoteKind == KindFor(real));
+        return await End();
+    }
+
+    /// <summary>
+    /// <c>--project &lt;id&gt; --board &lt;address&gt; --board-ort [--board-video &lt;file&gt;]</c>: 보드 › 실행 with 실행 방법
+    /// "ONNX Runtime" on the real board (docs/mockups/mockup-onnxruntime.html ⑥ ⑦). The run tab once the board said what
+    /// it has, the ONNX Runtime card of 유틸리티 with [실행 탭에서 돌려 보기] and the tab that button opens, the project's
+    /// check pictures and the toolkit's sample pictures (ONNX Runtime, then the app's runner for the comparison), saved
+    /// results, the other way and back on the second NPU, a video, models of other projects that are on the board with
+    /// and without their ONNX Runtime form, and the graphs of 상태. Nothing is installed: on a board without the app's
+    /// ONNX Runtime the capture says so and ends. Uses the board's NPU (allowed for the app's own programs) and puts the
+    /// project's model on the board. Writes <c>&lt;prefix&gt;.txt</c>.
+    /// With <c>--board-stop ort|compare</c> the capture does one thing instead: it presses [멈추기] in the middle of the
+    /// pictures (while ONNX Runtime runs them, or while the app's runner runs them for the comparison) and ends well when
+    /// the run ended, the board keeps no program and no busy file of it, and the next picture runs.
+    /// </summary>
+    private static async Task<int> BoardOrtAsync(ShellViewModel shell, AppServices services, ShellHost host, string outDir, string projectId,
+        string boardHost, string? video, string prefix, string? stop = null)
+    {
+        string Shot(string name) => Path.Combine(outDir, $"{prefix}-{name}.png");
+        var log = new List<string>();
+        var project = services.Projects.Load(projectId) ?? throw new FileNotFoundException("no such project in the capture workspace", projectId);
+        shell.OpenProject(project);
+        shell.NavigateTo("board");
+        var page = (BoardViewModel)shell.CurrentPage!;
+        page.Host = boardHost;
+        await page.ConnectCommand.ExecuteAsync(null);
+        log.Add($"connect: connected={page.IsConnected} error=[{page.ConnectError}] runner={shell.Board.Agent?.RunnerVersion}");
+        var run = page.Run;
+
+        async Task<int> End(bool good)
+        {
+            shell.FlushLog();
+            log.AddRange(shell.Log.Select(l => "log: " + l.Text));
+            if (shell.Board.IsConnected)
+                await shell.Board.DisconnectAsync();
+            log.Add(good ? "ok" : "NOT ok");
+            File.WriteAllLines(Path.Combine(outDir, prefix + ".txt"), log);
+            return good ? 0 : 1;
+        }
+
+        string Way() => $"row={run.CanChooseWay} ort={run.IsWayOrt} basic={run.IsWayBasic} npu={run.Npu} help=[{run.WayHelp}] error=[{run.Error}] " +
+                        $"target=[{run.TargetTitle} · {run.TargetCaption} · {run.SizeNote}]";
+        string Compare() => $"{run.CompareTitle}=[{(run.HasCompare ? run.CompareChip : "없음")}] tip=[{run.CompareTip}] " +
+                            $"{run.CompareHead}/{run.CompareOtherHead}=[{string.Join(" | ", run.CompareRows.Select(r => $"{r.Name} {r.Board} {r.Pc}"))}]";
+        string Result() => $"hud=[{run.HudWay} · {run.HudTime}] tag=[{run.PictureTag}] average=[{(run.HasAverage ? run.AverageText : "없음")}] basic=[{run.BasicTimeText}] " +
+                           $"tip=[{run.BasicTimeTip}] parts=[{(run.HasParts ? run.NpuPartText + " | " + run.CpuPartText : "")}] pc=[{run.PcEstimateText}] " +
+                           $"checks=[{string.Join(" | ", run.Checks.Select(c => $"{c.Text} ({c.Detail})"))}] " +
+                           $"badges=[{string.Join(" ", run.Photos.Select(p => p.Name + ":" + p.Badge))}] boxes=[{string.Join(" | ", run.Boxes.Select(b => b.Label))}] " +
+                           $"{Compare()} task=[{shell.TaskTitle} · {shell.TaskDetail}]";
+        bool AllRan() => run.Error.Length == 0 && run.Photos.Count > 0 && run.Photos.All(p => p.State == PhotoState.Done);
+
+        if (!page.IsConnected)
+            return await End(false);
+
+        // 실행: the row "실행 방법" comes once the board said what it has of ONNX Runtime
+        page.IsRunTab = true;
+        await Settle(shell);
+        log.Add("run tab: " + Way());
+        await WaitUntil(() => run.CanChooseWay, TimeSpan.FromSeconds(20));
+        await Settle(shell);
+        Save(host, Shot("1-run-basic"));
+        log.Add("run tab, board asked: " + Way());
+        if (!run.CanChooseWay)
+        {
+            log.Add("nothing more done: the board has no ONNX Runtime of this app, or this model has no form for it (보드 › 유틸리티 puts it there).");
+            return await End(false);
+        }
+
+        // a model that runs only with ONNX Runtime (design §11, docs/mockups/mockup-run-way.html ⑥): 기본 is off and says
+        // why, 속도 재기 and 오래 돌려 보기 of 관리 are off and say why (looked at before anything is on the board), and a
+        // few pictures run with ONNX Runtime alone (the runner cannot run the model, so nothing is compared)
+        if (project.Model is { } splitModel && RunWays.IsSplit(splitModel))
+        {
+            log.Add($"split: basic enabled={run.CanWayBasic} tip=[{run.BasicWayTip}]");
+            var splitGood = run.IsWayOrt && !run.CanWayBasic;
+            page.IsManageTab = true;
+            await page.Manage.Ready;
+            await Settle(shell);
+            Save(host, Shot("2-split-manage"));
+            log.Add($"manage: bench={page.Manage.BenchCommand.CanExecute(null)} soak={page.Manage.StartSoakCommand.CanExecute(null)} " +
+                    $"help=[{page.Manage.BenchHelp} | {page.Manage.SoakHelp}] error=[{page.Manage.Error}] " +
+                    $"board models=[{string.Join(" | ", page.Manage.Models.Select(m => $"{m.Title} · {m.Caption}"))}]");
+            splitGood &= !page.Manage.BenchCommand.CanExecute(null) && !page.Manage.StartSoakCommand.CanExecute(null);
+            page.IsRunTab = true;
+            await Settle(shell);
+            log.Add("run tab again: " + Way());
+            var splitPictures = services.Data.TestImages(project).Take(4).ToList();
+            if (splitPictures.Count == 0)
+                splitPictures.Add(services.EngineLayout!.SampleImage);
+            var splitStarted = DateTime.Now;
+            await run.RunPhotosAsync(splitPictures);
+            await run.Ready;
+            await Settle(shell);
+            Save(host, Shot("4-split-photos"));
+            log.Add($"pictures ({(DateTime.Now - splitStarted).TotalSeconds:0.0} s): " + Way());
+            log.Add("pictures: " + Result());
+            splitGood &= AllRan() && !run.HasCompare;
+            foreach (var photo in run.Photos.Skip(1))
+            {
+                run.SelectPhotoCommand.Execute(photo);
+                await run.Ready;
+                await Settle(shell);
+                log.Add($"picture {photo.Name}: hud=[{run.HudTime}] boxes={run.Boxes.Count}");
+            }
+
+            // a video the same way (--board-video): a model that gives boxes by itself (yolo26n, 2026-12-09) has them drawn
+            // on the frames and in the saved mp4 and CSV
+            if (video is not null)
+            {
+                var videoDir = Directory.CreateDirectory(Path.Combine(outDir, prefix + "-saved")).FullName;
+                if (services.Dialogs is SilentDialogs quiet)
+                    quiet.Folder = videoDir;
+                run.IsVideoMode = true;
+                await run.OpenVideoAsync(video);
+                await run.RunVideoCommand.ExecuteAsync(null);
+                await Settle(shell);
+                Save(host, Shot("4b-split-video"));
+                log.Add($"video: error=[{run.Error}] {run.ProgressText} frames={run.FrameMax + 1} speed=[{run.SpeedText}] {run.VideoTimeLabel}=[{run.NpuAverageText}] " +
+                        $"caption=[{run.VideoCaption}] hud=[{run.HudFrame} {run.HudVideoTime} {run.HudCount}] boxes=[{string.Join(" | ", run.VideoBoxes.Select(b => b.Label))}]");
+                splitGood &= run.Error.Length == 0 && run.FrameMax > 0 && run.VideoBoxes.Count > 0;
+                await run.SaveVideoResultCommand.ExecuteAsync(null);
+                log.Add($"saved video: [{run.VideoSaveText}] error=[{run.Error}] files=[{string.Join(" ", Directory.GetFiles(videoDir).Select(f => Path.GetFileName(f)).Order())}]");
+                run.IsPhotoMode = true;
+                await Settle(shell);
+            }
+
+            // 관리 after the run: the model is on the board without net.so and is listed with its way (ONNX Runtime only),
+            // it runs as a model of the board (as one of another project would), 속도 재기 is off for it, and [지우기]
+            // takes it off the board again (the capture's dialogs say yes)
+            page.IsManageTab = true;
+            await page.Manage.Ready;
+            await Settle(shell);
+            string Rows() => string.Join(" | ", page.Manage.Models.Select(m => $"{m.Title} · {m.Caption} · 기본={m.HasBasic} · ONNX Runtime={m.HasOrt}"));
+            log.Add("board models after the run: [" + Rows() + "]");
+            Save(host, Shot("5-split-listed"));
+            var listed = page.Manage.Models.FirstOrDefault(m => m.Info.Manifest?.Project == project.Id);
+            splitGood &= listed is { IsApp: true, HasBasic: false, HasOrt: true };
+            if (listed is not null)
+            {
+                run.UseBoardModel(listed.Info);
+                page.IsRunTab = true;
+                await Settle(shell);
+                log.Add("as a model of the board: " + Way());
+                splitGood &= run.IsBoardModel && run.IsWayOrt && !run.CanWayBasic;
+                await run.RunPhotosAsync([splitPictures[0]]);
+                await run.Ready;
+                await Settle(shell);
+                Save(host, Shot("6-split-board-model"));
+                log.Add("as a model of the board: " + Result());
+                splitGood &= AllRan() && !run.HasCompare;
+                page.IsManageTab = true;
+                await page.Manage.Ready;
+                await Settle(shell);
+                log.Add($"manage for it: bench={page.Manage.BenchCommand.CanExecute(null)} soak={page.Manage.StartSoakCommand.CanExecute(null)} " +
+                        $"help=[{page.Manage.BenchHelp}]");
+                splitGood &= !page.Manage.BenchCommand.CanExecute(null) && !page.Manage.StartSoakCommand.CanExecute(null);
+                await page.Manage.DeleteModelCommand.ExecuteAsync(listed);
+                await Settle(shell);
+                log.Add("after [지우기]: [" + Rows() + $"] error=[{page.Manage.Error}]");
+                splitGood &= page.Manage.Error.Length == 0 && page.Manage.Models.All(m => m.Info.Manifest?.Project != project.Id);
+                // the folder it ran is gone: the run tab is back on the project's model, which is not on the board any more
+                log.Add("run tab after [지우기]: " + Way());
+                splitGood &= !run.IsBoardModel && run.TargetCaption == "실행하면 보드에 올려요" && run.IsWayOrt && !run.CanWayBasic;
+            }
+            return await End(splitGood);
+        }
+
+        // ⑥ the card of 유틸리티 and its button
+        page.IsUtilitiesTab = true;
+        var card = page.Utilities.Ort;
+        await page.Utilities.Ready;
+        await Settle(shell);
+        if (!card.IsOpen)
+            card.IsOpen = true;
+        await Settle(shell);
+        Save(host, Shot("2-card"));
+        log.Add($"card: state={card.State} chip=[{card.ChipText}] title=[{card.Title}] meta=[{card.Meta}] open={card.IsOpen} button={card.TryInRunTabCommand.CanExecute(null)}");
+        card.TryInRunTabCommand.Execute(null);
+        await Settle(shell);
+        Save(host, Shot("3-run-ort-empty"));
+        log.Add($"button: run tab={page.IsRunTab} " + Way());
+        var good = page.IsRunTab && run.IsWayOrt;
+
+        // ⑦ pictures: ONNX Runtime first, then the app's runner runs the same ones for "기본 실행과 비교"
+        var pictures = services.Data.TestImages(project).ToList();
+        if (services.EngineLayout is { } layout && Directory.Exists(layout.DefaultCalibrationDir))
+            pictures.AddRange(Directory.GetFiles(layout.DefaultCalibrationDir).Where(f => f.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase)
+                || f.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".png", StringComparison.OrdinalIgnoreCase)).Order().Take(Math.Max(0, 6 - pictures.Count)));
+        if (stop is not null)
+        {
+            var from = DateTime.Now;
+            var going = run.RunPhotosAsync(pictures);
+            await WaitUntil(() => going.IsCompleted || (stop == "compare" ? run.Photos.Any(p => p.Basic is not null) : run.Photos.Any(p => p.State == PhotoState.Done)),
+                TimeSpan.FromMinutes(3));
+            var pressed = DateTime.Now;
+            var early = going.IsCompleted;
+            run.StopCommand.Execute(null);
+            await going;
+            await run.Ready;
+            await Settle(shell);
+            Save(host, Shot("4-stopped"));
+            log.Add($"stop ({stop}): pressed after {(pressed - from).TotalSeconds:0.0} s{(early ? " (the run had ended)" : "")}, the run ended " +
+                    $"{(DateTime.Now - pressed).TotalSeconds:0.0} s later: " + Result());
+            // what the board keeps of it: right away, and a moment later (the program ends when its connection closes)
+            const string look = "(ps -ef 2>/dev/null || ps w) | grep -E 'ort_serve|topst-runner serve' | grep -v grep; echo ==; ls -A /tmp/topst-runner 2>/dev/null; echo ==; ls -A /tmp/topst-ort 2>/dev/null";
+            string Flat(string text) => string.Join(" | ", text.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0));
+            var now = await shell.Board.Ssh!.RunAsync(look);
+            log.Add("board right after the stop: [" + Flat(now.StdOut) + "]");
+            await Task.Delay(TimeSpan.FromSeconds(6));
+            var later = await shell.Board.Ssh!.RunAsync(look);
+            log.Add("board 6 s later: [" + Flat(later.StdOut) + "]");
+            var parts = later.StdOut.Split("==");
+            good &= !early && run.Error.Length == 0 && parts.Length == 3 && parts[0].Trim().Length == 0 && parts[1].Trim().Length == 0;
+            // and the board is free for the next picture
+            await run.RunPhotosAsync([pictures[0]]);
+            await run.Ready;
+            await Settle(shell);
+            Save(host, Shot("5-after-stop"));
+            log.Add("next picture: " + Result());
+            good &= run.Error.Length == 0 && run.Photos[^1].State == PhotoState.Done;
+            return await End(good);
+        }
+        var started = DateTime.Now;
+        var running = run.RunPhotosAsync(pictures);
+        await WaitUntil(() => running.IsCompleted || run.Photos.Any(p => p.State == PhotoState.Done), TimeSpan.FromMinutes(3));
+        await Settle(shell);
+        Save(host, Shot("4-ort-running"));
+        log.Add($"first picture after {(DateTime.Now - started).TotalSeconds:0.0} s: " + Result());
+        await WaitUntil(() => running.IsCompleted || run.Photos.Any(p => p.Basic is not null), TimeSpan.FromMinutes(3));
+        await Settle(shell);
+        Save(host, Shot("4b-ort-comparing"));
+        log.Add($"comparison pass after {(DateTime.Now - started).TotalSeconds:0.0} s: " + Result());
+        await running;
+        await run.Ready;
+        await Settle(shell);
+        Save(host, Shot("5-ort-photos"));
+        log.Add($"pictures ({(DateTime.Now - started).TotalSeconds:0.0} s): " + Way());
+        log.Add("pictures: " + Result());
+        good &= AllRan() && run.HasAverage && run.Photos.All(p => p.Basic is not null);
+        foreach (var photo in run.Photos.Skip(1))
+        {
+            run.SelectPhotoCommand.Execute(photo);
+            await run.Ready;
+            await Settle(shell);
+            log.Add($"picture {photo.Name}: hud=[{run.HudTime}] boxes={run.Boxes.Count} {Compare()}");
+        }
+        Save(host, Shot("5b-ort-photo-other"));
+
+        // "결과 저장" into a folder next to the shots, as if the user picked it
+        var saveDir = Directory.CreateDirectory(Path.Combine(outDir, prefix + "-saved")).FullName;
+        if (services.Dialogs is SilentDialogs silent)
+            silent.Folder = saveDir;
+        string Saved() => string.Join(" ", Directory.GetFiles(saveDir).Select(f => Path.GetFileName(f)).Order());
+        await run.SavePhotosCommand.ExecuteAsync(null);
+        await Settle(shell);
+        Save(host, Shot("5c-ort-saved"));
+        log.Add($"saved pictures: [{run.PhotoSaveText}] files=[{Saved()}]");
+
+        // the other way: the same pictures run again with the app's runner, and the screen is the one from before
+        run.IsWayBasic = true;
+        await run.WayRun;
+        await run.Ready;
+        await Settle(shell);
+        Save(host, Shot("6-basic-again"));
+        log.Add("기본: " + Way());
+        log.Add("기본: " + Result());
+        good &= AllRan() && !run.IsWayOrt;
+        await run.SavePhotosCommand.ExecuteAsync(null);
+        log.Add($"saved pictures (기본): [{run.PhotoSaveText}] files=[{Saved()}]");
+
+        // and back, on the second NPU
+        run.IsNpu1 = true;
+        run.IsWayOrt = true;
+        await run.WayRun;
+        await run.Ready;
+        await Settle(shell);
+        Save(host, Shot("7-ort-npu1"));
+        log.Add("NPU 1: " + Way());
+        log.Add("NPU 1: " + Result());
+        good &= AllRan() && run.IsWayOrt;
+
+        var history = shell.Board.History;
+        string Busiest(int npu, DateTimeOffset since) =>
+            history.Samples.Where(s => s.At >= since).Select(s => s.Status.Npus.Length > npu ? s.Status.Npus[npu].Busy : 0).DefaultIfEmpty(0).Max()
+                .ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+        if (video is not null)
+        {
+            // a video the same way, still on the second NPU: only ONNX Runtime runs it
+            var from = DateTimeOffset.Now;
+            run.IsVideoMode = true;
+            await run.OpenVideoAsync(video);
+            await Settle(shell);
+            Save(host, Shot("8-video-ready"));
+            var playing = run.RunVideoCommand.ExecuteAsync(null);
+            await WaitUntil(() => playing.IsCompleted || (run.TotalFrames > 0 && run.DoneFrames >= run.TotalFrames / 2), TimeSpan.FromMinutes(5));
+            await Settle(shell);
+            Save(host, Shot("8b-video-running"));
+            log.Add($"video mid: {run.ProgressText} speed=[{run.SpeedText}] {run.VideoTimeLabel}=[{run.NpuAverageText}] remain=[{run.RemainText}] " +
+                    $"hud=[{run.HudFrame} {run.HudVideoTime} {run.HudCount}] status=[NPU {page.Npu0Now} / {page.Npu1Now} · CPU {page.CpuNow}] task=[{shell.TaskTitle} · {shell.TaskDetail}]");
+            await playing;
+            await Settle(shell);
+            Save(host, Shot("8c-video-done"));
+            log.Add($"video done: error=[{run.Error}] {run.ProgressText} frames={run.FrameMax + 1} speed=[{run.SpeedText}] {run.VideoTimeLabel}=[{run.NpuAverageText}] " +
+                    $"caption=[{run.VideoCaption}] help=[{run.WayHelp}] busiest NPU 0=[{Busiest(0, from)}] NPU 1=[{Busiest(1, from)}]");
+            good &= run.Error.Length == 0 && run.FrameMax > 0;
+            await run.SaveVideoResultCommand.ExecuteAsync(null);
+            log.Add($"saved video: [{run.VideoSaveText}] error=[{run.Error}] files=[{Saved()}]");
+            run.IsPhotoMode = true;
+        }
+        run.IsNpu0 = true;
+
+        // models of other projects that are on the board: one with its ONNX Runtime form keeps the row, one without loses it
+        page.IsManageTab = true;
+        await page.Manage.Ready;
+        await Settle(shell);
+        log.Add($"board models: [{string.Join(" | ", page.Manage.Models.Select(m => $"{m.Title} · {m.Caption} · app={m.IsApp} · form={m.Info.Manifest?.Ort?.File ?? "없음"}"))}]");
+        if (page.Manage.Models.FirstOrDefault(m => m.IsApp && m.Info.Manifest is { Ort: not null } manifest && manifest.Project != project.Id) is { } withForm)
+        {
+            page.Manage.RunModelCommand.Execute(withForm);
+            await Settle(shell);
+            log.Add("board model with the form: " + Way());
+            good &= run.CanChooseWay && run.IsWayOrt;
+            await run.RunPhotosAsync([services.EngineLayout!.SampleImage]);
+            await run.Ready;
+            await Settle(shell);
+            Save(host, Shot("9-board-model-ort"));
+            log.Add("board model with the form: " + Result());
+            good &= AllRan();
+        }
+        if (page.Manage.Models.FirstOrDefault(m => m.Info.Manifest?.Ort is null) is { } withoutForm)
+        {
+            page.Manage.RunModelCommand.Execute(withoutForm);
+            await Settle(shell);
+            Save(host, Shot("9b-board-model-no-form"));
+            log.Add("board model without the form: " + Way());
+            good &= !run.CanChooseWay && run.IsWayBasic;
+        }
+        run.UseProjectModelCommand.Execute(null);
+        await Settle(shell);
+        log.Add("project model again: " + Way());
+
+        // the graphs of 상태 after all of the above: the runs with their names, and which NPU was busy
+        page.IsStatusTab = true;
+        await Task.Delay(TimeSpan.FromSeconds(2.5));
+        await Settle(shell);
+        Save(host, Shot("10-status-graphs"));
+        log.Add($"graphs: samples={history.Samples.Count} runs=[{string.Join(" | ", history.Spans.Select(s => $"{s.Label} {((s.To ?? DateTimeOffset.Now) - s.From).TotalSeconds:0} s"))}] " +
+                $"busiest NPU 0=[{Busiest(0, DateTimeOffset.MinValue)}] NPU 1=[{Busiest(1, DateTimeOffset.MinValue)}]");
+        return await End(good);
+    }
+
     private static async Task WaitUntil(Func<bool> done, TimeSpan limit)
     {
         var watch = System.Diagnostics.Stopwatch.StartNew();
         while (!done() && watch.Elapsed < limit)
             await Task.Delay(100);
+    }
+
+    /// <summary>
+    /// Turns the mouse wheel over the code box of the open card and says whether the page around it moved. The box has a
+    /// scroller of its own (lines longer than a narrow window move sideways), and a scroller keeps the wheel for itself
+    /// unless it is told to pass it on (<see cref="WheelPass"/>): without that the page stands still under the pointer.
+    /// The two events are raised as the input system raises them: the preview first, then the wheel event, already
+    /// marked handled when the preview was.
+    /// </summary>
+    private static string WheelOverCodeBox(FrameworkElement root)
+    {
+        root.UpdateLayout();
+        // drawn without a window nothing "is visible": what is shown has a size
+        if (FindWhere<System.Windows.Controls.ScrollViewer>(root, s => WheelPass.GetToParent(s) && s.ActualWidth > 0) is not { } box)
+            return "no code box found";
+        System.Windows.Controls.ScrollViewer? page = null;
+        for (var parent = VisualTreeHelper.GetParent(box); parent is not null && page is null; parent = VisualTreeHelper.GetParent(parent))
+            page = parent as System.Windows.Controls.ScrollViewer;
+        if (page is null)
+            return "no page around the code box";
+        var before = page.VerticalOffset;
+        var over = box.Content as UIElement ?? box;
+        var mouse = System.Windows.Input.Mouse.PrimaryDevice;
+
+        // one notch down over the code; where the page is afterwards (and back again)
+        double Turn()
+        {
+            var preview = new System.Windows.Input.MouseWheelEventArgs(mouse, Environment.TickCount, -120) { RoutedEvent = UIElement.PreviewMouseWheelEvent };
+            over.RaiseEvent(preview);
+            over.RaiseEvent(new System.Windows.Input.MouseWheelEventArgs(mouse, Environment.TickCount, -120) { RoutedEvent = UIElement.MouseWheelEvent, Handled = preview.Handled });
+            page.UpdateLayout();
+            var now = page.VerticalOffset;
+            page.ScrollToVerticalOffset(before);
+            page.UpdateLayout();
+            return now;
+        }
+
+        var after = Turn();
+        // the same turn with the pass switched off: the box keeps the wheel, which is what this check is there to catch
+        WheelPass.SetToParent(box, false);
+        var kept = Turn();
+        WheelPass.SetToParent(box, true);
+        var reach = $"it can go to {page.ScrollableHeight:0}, the box sideways to {box.ScrollableWidth:0}; without the pass {before:0} -> {kept:0}";
+        return after > before ? $"page moved {before:0} -> {after:0} ({reach})" : $"page did not move from {before:0} ({reach})";
+    }
+
+    private static T? FindWhere<T>(DependencyObject root, Func<T, bool> wanted) where T : DependencyObject
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T found && wanted(found))
+                return found;
+            if (FindWhere(child, wanted) is { } deeper)
+                return deeper;
+        }
+        return null;
     }
 
     private static T? Find<T>(DependencyObject root) where T : DependencyObject
@@ -888,6 +1921,18 @@ internal static class ScreenCapture
             Commands = ["python3.12", "python3"], FreeBytes = (long)(3.1 * Gb),
         };
         var installedBeside = installed with { Commands = ["python3.12"], BoardCommands = withPython.BoardCommands };
+        // ONNX Runtime · NPU 실행 공급자 (docs/mockups/mockup-onnxruntime.html ③–⑥): what a board says of it
+        var o = u.Ort;
+        var ortStock = new BoardOrtState { FreeBytes = stock.FreeBytes };
+        var ortReady = new BoardOrtState { HasPython = true, FreeBytes = installed.FreeBytes };
+        var ortInstalled = ortReady with
+        {
+            Installed = true, Linked = true, Auto = true, Version = "1.32.0", Numpy = "2.5.5", Provider = o.Package?.Version ?? "0.4.0", Npus = [0, 1],
+            InstalledAt = DateTimeOffset.Now.Date.AddHours(23).AddMinutes(52), Bytes = o.Spec?.InstalledBytes ?? 0, FreeBytes = (long)(3.0 * Gb),
+        };
+        // installed by an app before provider 0.4.0: programs there would need a line of their own for the provider
+        var ortOld = ortInstalled with { Auto = false, Provider = "0.3.0" };
+        o.ShowForCapture(UtilityCardState.NotInstalled, ortStock);
 
         u.ShowForCapture(UtilityCardState.NotInstalled, stock);
         await Settle(shell);
@@ -913,17 +1958,60 @@ internal static class ScreenCapture
         u.ShowForCapture(UtilityCardState.Failed, stock, error: "파이썬을 받지 못했어요.", help: "인터넷 연결을 확인하고 다시 시도해 주세요. 받던 부분부터 이어서 받아요.");
         await Settle(shell);
         Save(host, Shot("5-failed"));
+
+        // ONNX Runtime on a board that has the app's Python (③ ④ ⑤ ⑥), then on one that has none (it comes along)
+        async Task Ort(string name, UtilityCardState state, BoardOrtState board, bool downloaded = false, string error = "", string help = "",
+            double upload = 0.58, int seconds = 0, bool open = false)
+        {
+            o.ShowForCapture(state, board, downloaded, error, help, upload, seconds > 0 ? TimeSpan.FromSeconds(seconds) : null, open);
+            await Settle(shell);
+            Save(host, Shot(name));
+        }
+        u.ShowForCapture(UtilityCardState.Installed, installed);
+        await Ort("6-ort-list", UtilityCardState.NotInstalled, ortReady);
+        await Ort("7-ort-confirm", UtilityCardState.Confirm, ortReady);
+        await Ort("7b-ort-confirm-downloaded", UtilityCardState.Confirm, ortReady, downloaded: true);
+        await Ort("8-ort-installing", UtilityCardState.Installing, ortReady, seconds: 11);
+        await Ort("9-ort-installed", UtilityCardState.Installed, ortInstalled, open: true);
+        var wheel = WheelOverCodeBox(host);
+        await Ort("9b-ort-installed-closed", UtilityCardState.Installed, ortInstalled);
+        await Ort("9c-ort-old", UtilityCardState.Installed, ortOld, open: true);
+        var oldChip = $"old install: chip=[{o.ChipText}] {o.ChipKind} update={o.NeedsUpdate} can={o.InstallCommand.CanExecute(null)} note=[{o.HeaderNote}]";
+        await Ort("9d-ort-old-confirm", UtilityCardState.Confirm, ortOld);
+        var oldConfirm = $"old install, confirm: button=[{o.StartInstallText}] title=[{o.Title}] chip=[{o.ChipText}] {o.ChipKind} put=[{o.PutText}] text=[{o.Description}]";
+        await Ort("9e-ort-old-updating", UtilityCardState.Installing, ortOld, seconds: 11);
+        var oldUpdating = $"old install, updating: title=[{o.Title}] chip=[{o.ChipText}] put=[{o.PutText}]";
+        await Ort("9f-ort-old-failed", UtilityCardState.Failed, ortOld, error: "앱의 파이썬에 연결하지 못했어요",
+            help: "같은 이름(telechips_ndolphin_ep)의 파이썬 패키지를 라이브러리로 넣었다면 지우고 다시 시도해 주세요.", upload: 1, seconds: 23);
+        var oldFailed = $"old install, update failed: title=[{o.Title}] chip=[{o.ChipText}] put=[{o.PutText}] note=[{o.HeaderNote}]";
+        await Ort("10-ort-failed", UtilityCardState.Failed, ortReady, error: "ONNX Runtime이 NPU 실행 공급자를 불러오지 못했어요",
+            help: "보드를 껐다 켠 뒤 다시 시도해 주세요. 그래도 안 되면 아래 기록을 TOPST에 보내 주세요.", upload: 1, seconds: 19);
+        u.ShowForCapture(UtilityCardState.NotInstalled, stock);
+        await Ort("11-ort-list-no-python", UtilityCardState.NotInstalled, ortStock);
+        await Ort("12-ort-confirm-no-python", UtilityCardState.Confirm, ortStock);
+        await Ort("13-ort-installing-no-python", UtilityCardState.Installing, ortStock, upload: 0.31, seconds: 34);
         File.WriteAllLines(Path.Combine(outDir, prefix + ".txt"),
-            [$"catalog: {u.Catalog?.Root} python={u.Python?.Version} {u.Python?.Download.Bytes} B", $"problem=[{u.Problem}]"]);
-        return u.Python is null ? 1 : 0;
+            [$"catalog: {u.Catalog?.Root} python={u.Python?.Version} {u.Python?.Download.Bytes} B", $"problem=[{u.Problem}]",
+             $"onnxruntime: {o.Spec?.Version} {o.Spec?.DownloadBytes} B package=[{o.PackageText}] problem=[{o.Problem}]",
+             $"snippet=[{o.Snippet}]", $"help=[{o.SnippetHelp}]", oldChip, oldConfirm, oldUpdating, oldFailed, $"wheel over the code box: {wheel}"]);
+        return u.Python is null || o.Spec is null || !wheel.StartsWith("page moved", StringComparison.Ordinal) ? 1 : 0;
     }
 
     /// <summary>
     /// <c>--board-utilities &lt;address&gt; [--remove] [--install]</c>: 보드 › 유틸리티 with the real board — what it has;
     /// with <c>--remove</c> it takes an installed Python off first ([지우기]), with <c>--install</c> it installs it for real
     /// ([설치] → [설치 시작]: downloads the file once into the capture's workspace, then puts it on the board).
+    /// <c>--remove-ort</c> and <c>--install-ort</c> do the same with ONNX Runtime and the NPU execution provider, which
+    /// brings the app's Python along where the board has none. They need <c>--expect-root &lt;folder&gt;</c>, the app's
+    /// folder on the board as this app's catalog has it (<c>/opt/topst-toolkit</c>): a capture started from an app folder
+    /// with another catalog changes nothing. And they send only files this PC already has (the workspace's
+    /// <c>downloads\board</c>): nothing is downloaded. With <c>--cancel-ort &lt;seconds&gt;</c> the capture presses [취소]
+    /// that long after [설치 시작] and ends well when the card is back where nothing is installed;
+    /// <c>--cancel-python &lt;seconds&gt;</c> does the same with the Python card's install (<c>--install</c>).
     /// </summary>
-    private static async Task<int> BoardUtilitiesAsync(ShellViewModel shell, ShellHost host, string outDir, string boardHost, bool install, bool remove, string prefix)
+    private static async Task<int> BoardUtilitiesAsync(ShellViewModel shell, ShellHost host, string outDir, string boardHost, bool install, bool remove, string prefix,
+        bool installOrt = false, bool removeOrt = false, string? expectRoot = null, double? cancelOrtAfter = null,
+        double? cancelPythonAfter = null)
     {
         string Shot(string name) => Path.Combine(outDir, $"{prefix}-{name}.png");
         var log = new List<string>();
@@ -945,6 +2033,7 @@ internal static class ScreenCapture
         string State() => $"state={u.State} chip=[{u.ChipText}] title=[{u.Title}] meta=[{u.Meta}] note=[{u.HeaderNote}] command=[{u.CommandLine}] " +
                           $"help=[{u.CommandHelp}] put=[{u.PutText}] free=[{u.BoardFreeText}] error=[{u.ErrorTitle} {u.ErrorHelp}] problem=[{u.Problem}]";
         log.Add("board: " + State());
+        var pythonCancelled = false;
         if (remove && u.State == UtilityCardState.Installed)
         {
             await u.RemoveCommand.ExecuteAsync(null);
@@ -961,6 +2050,20 @@ internal static class ScreenCapture
             var started = DateTime.Now;
             var running = u.StartInstallCommand.ExecuteAsync(null);
             var shot = 0;
+            if (cancelPythonAfter is { } after)
+            {
+                await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(after)));
+                if (!running.IsCompleted && u.State == UtilityCardState.Installing)
+                {
+                    await Settle(shell);
+                    Save(host, Shot("3-before-cancel"));
+                    log.Add($"cancel ({(DateTime.Now - started).TotalSeconds:0.0} s): {State()} steps=[{string.Join(" | ", u.Steps.Select(s => $"{s.Title} {s.State} {s.Right} {s.Detail}"))}]");
+                    u.CancelInstallCommand.Execute(null);
+                    pythonCancelled = true;
+                }
+                else
+                    log.Add($"cancel: not pressed, the install had ended after {(DateTime.Now - started).TotalSeconds:0.0} s");
+            }
             while (!running.IsCompleted)
             {
                 await Task.Delay(TimeSpan.FromSeconds(shot == 0 ? 2 : 4));
@@ -977,8 +2080,446 @@ internal static class ScreenCapture
             Save(host, Shot("4-after"));
             log.Add("after: " + State());
         }
+
+        var o = u.Ort;
+        string OrtState() => $"state={o.State} chip=[{o.ChipText}] title=[{o.Title}] meta=[{o.Meta}] note=[{o.HeaderNote}] put=[{o.PutText}] free=[{o.BoardFreeText}] " +
+                             $"python={o.HasPython} downloaded={o.IsDownloaded} open={o.IsOpen} error=[{o.ErrorTitle} {o.ErrorHelp}] problem=[{o.Problem}]";
+        string OrtSteps() => string.Join(" | ", o.Steps.Select(s => $"{s.Title} {s.State} {s.Right} {s.Detail}"));
+        log.Add($"ort: root={u.Catalog?.Root} " + OrtState());
+        // a cancelled Python install ends well when the card is back where nothing is installed
+        var ok = cancelPythonAfter is null || !install || (pythonCancelled && u.State == UtilityCardState.NotInstalled);
+        if ((installOrt || removeOrt) && (expectRoot is null || u.Catalog?.Root != expectRoot))
+        {
+            log.Add($"ort: nothing done. The app's folder on the board is {u.Catalog?.Root}; --expect-root says {expectRoot ?? "nothing"}.");
+            ok = false;
+        }
+        else
+        {
+            if (removeOrt && o.State == UtilityCardState.Installed)
+            {
+                await o.RemoveCommand.ExecuteAsync(null);
+                await Settle(shell);
+                Save(host, Shot("5-ort-removed"));
+                log.Add("ort removed: " + OrtState());
+            }
+            if (installOrt && o.State == UtilityCardState.NotInstalled && (!o.IsDownloaded || (!o.HasPython && !u.IsDownloaded)))
+            {
+                log.Add($"ort: nothing done. The files are not on this PC (onnxruntime · numpy {o.IsDownloaded}, python {u.IsDownloaded}), and a capture downloads none.");
+                ok = false;
+            }
+            else if (installOrt && o.State == UtilityCardState.NotInstalled)
+            {
+                o.InstallCommand.Execute(null);
+                await Settle(shell);
+                Save(host, Shot("6-ort-confirm"));
+                log.Add($"ort confirm: files=[{string.Join(" | ", o.DownloadLines)}] package=[{o.PackageText}] needs=[{o.NeedsText}] space=[{o.SpaceText} {o.FreeText}] " +
+                        $"folder=[{o.FolderText}] python note=[{(o.ShowsPythonNote ? o.PythonNote : "")}]");
+                var started = DateTime.Now;
+                var running = o.StartInstallCommand.ExecuteAsync(null);
+                var shot = 0;
+                var cancelled = false;
+                if (cancelOrtAfter is { } after)
+                {
+                    // [취소] in the middle: the card has to come back to "nothing installed" and the board keeps no half of it
+                    await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(after)));
+                    if (!running.IsCompleted && o.State == UtilityCardState.Installing)
+                    {
+                        await Settle(shell);
+                        Save(host, Shot("7-ort-before-cancel"));
+                        log.Add($"ort cancel ({(DateTime.Now - started).TotalSeconds:0.0} s): {OrtState()} steps=[{OrtSteps()}]");
+                        o.CancelInstallCommand.Execute(null);
+                        cancelled = true;
+                    }
+                    else
+                        log.Add($"ort cancel: not pressed, the install had ended after {(DateTime.Now - started).TotalSeconds:0.0} s");
+                }
+                while (!running.IsCompleted)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(shot == 0 ? 2 : 5));
+                    if (shot < 8 && o.State == UtilityCardState.Installing)
+                    {
+                        await Settle(shell);
+                        Save(host, Shot($"7-ort-installing-{++shot}"));
+                        log.Add($"ort installing ({(DateTime.Now - started).TotalSeconds:0} s): {OrtState()} steps=[{OrtSteps()}]");
+                    }
+                }
+                await running;
+                log.Add($"ort install took {(DateTime.Now - started).TotalSeconds:0} s");
+                await Settle(shell);
+                Save(host, Shot("8-ort-after"));
+                log.Add($"ort after: {OrtState()} steps=[{OrtSteps()}]");
+                log.Add($"ort after: snippet help=[{o.SnippetHelp}] python: {State()}");
+                ok = cancelOrtAfter is null ? o.State == UtilityCardState.Installed : cancelled && o.State == UtilityCardState.NotInstalled;
+            }
+        }
         shell.FlushLog();
         log.AddRange(shell.Log.Select(l => "log: " + l.Text));
+        await shell.Board.DisconnectAsync();
+        File.WriteAllLines(Path.Combine(outDir, prefix + ".txt"), log);
+        return ok ? 0 : 1;
+    }
+
+    /// <summary>
+    /// <c>--board-libraries demo</c>: every state of 보드 › 유틸리티 › 라이브러리 (docs/mockups/mockup-board-libraries.html)
+    /// with made-up packages and board answers, no board and no network.
+    /// </summary>
+    private static async Task<int> BoardLibrariesDemoAsync(ShellViewModel shell, ShellHost host, string outDir, string prefix)
+    {
+        string Shot(string name) => Path.Combine(outDir, $"{prefix}-{name}.png");
+        shell.NavigateTo("board");
+        await Settle(shell);
+        var page = (BoardViewModel)shell.CurrentPage!;
+        page.IsConnected = true;
+        page.ChipText = "연결됨";
+        page.ChipKind = ChipKind.Ok;
+        page.HeaderCaption = "ai-g-topst · 192.168.0.100";
+        page.IsUtilitiesTab = true;
+        var u = page.Utilities;
+        var l = u.Libraries;
+        const long Gb = 1L << 30, Mb = 1L << 20;
+        var stock = new BoardUtilityState { FreeBytes = (long)(3.0 * Gb), TempFreeBytes = 684 * Mb };
+        var python = stock with
+        {
+            Installed = true, Version = "3.12.16", InstalledAt = DateTimeOffset.Now.Date.AddHours(9).AddMinutes(40), Bytes = 88 * Mb,
+            Commands = ["python3.12"], BoardCommands = new Dictionary<string, string> { ["python3"] = "Python 3.10.13" },
+        };
+        var sonames = new Dictionary<string, string>
+        {
+            ["libc.so.6"] = "/lib/libc.so.6", ["libssl.so.3"] = "/usr/lib/libssl.so.3", ["libcrypto.so.3"] = "/usr/lib/libcrypto.so.3",
+            ["libstdc++.so.6"] = "/usr/lib/libstdc++.so.6", ["libgcc_s.so.1"] = "/lib/libgcc_s.so.1", ["libz.so.1"] = "/lib/libz.so.1",
+        };
+        BoardLibraryFacts Facts(bool hasPython, params BoardLibraryInfo[] installed) => new()
+        {
+            SoNames = sonames, HasPython = hasPython, FreeBytes = (long)(3.0 * Gb), Glibc = new Version(2, 35), CxxGcc = 11, Installed = installed,
+        };
+        var noPython = Facts(false);
+        var withPython = Facts(true);
+
+        DebPackage Deb(string name, string version, string description, long size, string depends, string source) => new()
+        {
+            Name = name, Version = version, Architecture = "arm64", Section = "libs", Source = source, Description = description, Size = size,
+            Filename = $"pool/main/{source[0]}/{source}/{name}_{version}_arm64.deb", Suite = "jammy", Depends = UbuntuArchive.ParseRelations(depends),
+        };
+        var libc6 = Deb("libc6", "2.35-0ubuntu3.8", "GNU C Library: Shared libraries", 2_900_000, "", "glibc");
+        var libssl3 = Deb("libssl3", "3.0.2-0ubuntu1.18", "Secure Sockets Layer toolkit - shared libraries", 1_150_000, "libc6 (>= 2.34)", "openssl");
+        var cjson = Deb("libcjson1", "1.7.15-1", "Ultralightweight JSON parser in ANSI C", 15_400, "libc6 (>= 2.17)", "cjson");
+        var mosq = Deb("libmosquitto1", "2.0.11-1ubuntu1", "MQTT version 5.0/3.1.1/3.1 client library", 62_300, "libc6 (>= 2.34), libcjson1 (>= 1.7.14), libssl3 (>= 3.0.0~~alpha1)", "mosquitto");
+        var mosqDev = Deb("libmosquitto-dev", "2.0.11-1ubuntu1", "MQTT version 5.0/3.1.1/3.1 client library, development files", 40_100, "libmosquitto1 (= 2.0.11-1ubuntu1)", "mosquitto")
+            with { Section = "libdevel" };
+        var pahoC = Deb("libpaho-mqtt1.3", "1.3.9-1", "Eclipse Paho MQTT C client library", 101_000, "libc6 (>= 2.34), libssl3 (>= 3.0.0~~alpha1)", "paho.mqtt.c");
+        var pahoCpp = Deb("libpaho-mqttpp3-1", "1.2.0-2", "Eclipse Paho MQTT C++ client library", 168_000, "libc6 (>= 2.17), libpaho-mqtt1.3 (>= 1.3.8), libstdc++6 (>= 12)", "paho.mqtt.cpp");
+
+        LibraryCandidate C(DebPackage p, DebClosure closure, DebPackage? dev, BoardLibraryFacts facts) => new()
+        {
+            Kind = LibraryKind.C, Name = p.Name, Version = DebVersion.Upstream(p.Version), Summary = p.Description, Package = p, Closure = closure,
+            Development = dev, Fit = BoardLibraryFinder.Estimate(closure, facts), DownloadBytes = closure.DownloadBytes,
+        };
+        var mosquitto = C(mosq, new DebClosure(mosq, [mosq, cjson], [libc6, libssl3], [], []), mosqDev, withPython);
+        var pahoMqttCpp = C(pahoCpp, new DebClosure(pahoCpp, [pahoCpp, pahoC], [libc6, libssl3], [], []), null, withPython);
+        var paho = BoardLibraryFinder.Candidate(new PyPackage("paho-mqtt", "2.2.0", "MQTT version 5.0/3.1.1 client class", "EPL-2.0 OR BSD-3-Clause",
+            "paho_mqtt-2.2.0-py3-none-any.whl", 77_202, [], "https://pypi.org/project/paho-mqtt/2.2.0/"));
+        var found = new[] { mosquitto, paho, pahoMqttCpp };
+
+        var installedMosq = new BoardLibraryInfo
+        {
+            Id = "libmosquitto1", Kind = "c", Title = "libmosquitto1", Version = "2.0.11", Source = "ubuntu-22.04",
+            Packages = ["libmosquitto1 2.0.11-1ubuntu1", "libcjson1 1.7.15-1"], LibDirs = ["/opt/topst-toolkit/libs/libmosquitto1/usr/lib/aarch64-linux-gnu"],
+            Installed = DateTimeOffset.Now.Date.AddHours(10).AddMinutes(12).ToString("yyyy-MM-ddTHH:mm:sszzz", System.Globalization.CultureInfo.InvariantCulture),
+            Bytes = 182_000, BoardBytes = 196 * 1024,
+        };
+        var installedPaho = new BoardLibraryInfo
+        {
+            Id = "py-paho-mqtt", Kind = "python", Title = "paho-mqtt", Version = "2.2.0", Source = "pypi", Packages = ["paho_mqtt-2.2.0-py3-none-any.whl"],
+            Imports = ["paho"], Installed = DateTimeOffset.Now.Date.AddHours(10).AddMinutes(14).ToString("yyyy-MM-ddTHH:mm:sszzz", System.Globalization.CultureInfo.InvariantCulture),
+            Bytes = 77_202, BoardBytes = 412 * 1024,
+        };
+        var installedMylib = new BoardLibraryInfo
+        {
+            Id = "mylib", Kind = "c", Title = "mylib", Version = "1.0.0", Source = "build", LibDirs = ["/opt/topst-toolkit/libs/mylib/lib"],
+            Installed = DateTimeOffset.Now.Date.AddHours(10).AddMinutes(31).ToString("yyyy-MM-ddTHH:mm:sszzz", System.Globalization.CultureInfo.InvariantCulture),
+            Bytes = 118_000, BoardBytes = 124 * 1024,
+        };
+        var flags = new Dictionary<string, string>
+        {
+            ["libmosquitto1"] = @"-I""C:\TOPST\board-sysroot\usr\include"" -L""C:\TOPST\board-sysroot\usr\lib\aarch64-linux-gnu"" -Wl,-rpath-link,""C:\TOPST\board-sysroot\usr\lib\aarch64-linux-gnu"" -lmosquitto",
+            ["mylib"] = @"-I""C:\TOPST\board-sysroot\usr\include"" -L""C:\TOPST\board-sysroot\usr\lib"" -Wl,-rpath-link,""C:\TOPST\board-sysroot\usr\lib"" -lmylib",
+        };
+        var buildSources = new Dictionary<string, string> { ["mylib"] = @"D:\work\mylib" };
+        var notes = new List<string>();
+        void Note(string name) => notes.Add($"{name}: state={l.State} put=[{l.PutText}] head=[{l.ResultsHead}] fit=[{l.FitText}] with=[{l.WithText}] onboard=[{l.OnBoardText}] " +
+                                             $"where=[{l.WhereText}] register=[{l.RegisterText}] dev=[{l.DevelopmentText}] error=[{l.ErrorTitle} {l.ErrorHelp}] " +
+                                             $"results=[{string.Join(" | ", l.Results.Select(r => $"{r.Title} {r.FitText} {r.Detail}"))}] " +
+                                             $"installed=[{string.Join(" | ", l.Installed.Select(r => $"{r.Title} {r.Detail} {r.BuildFlags} rebuild={r.CanRebuild}"))}] " +
+                                             $"missing=[{l.MissingTitle} / {l.MissingText}] source=[{l.SourcePathText} {l.SourceKindText} {l.SourceProblem}] " +
+                                             $"tools={l.NeedsBuildTools} [{l.CxxPartText} {l.CxxPartSize} {l.BuildToolsDownloadText}] chip=[{l.ChipText} / {l.FailedChipText}] " +
+                                             $"log=[{l.BuildLog1} / {l.BuildLog2}] steps=[{string.Join(" | ", l.Steps.Select(s => $"{s.Title} {s.State} {s.Right}"))}] task=[{shell.TaskTitle} {shell.TaskDetail}]");
+
+        // ① a stock board: Python's card open (not installed), the library card empty
+        u.ShowForCapture(UtilityCardState.NotInstalled, stock);
+        l.ShowForCapture(LibraryCardState.Idle, noPython);
+        await Settle(shell);
+        Save(host, Shot("1-empty-stock"));
+        Note("1-empty-stock");
+        // ① with the app's Python: it shrinks to its pill
+        u.ShowForCapture(UtilityCardState.Installed, python);
+        l.ShowForCapture(LibraryCardState.Idle, withPython);
+        await Settle(shell);
+        Save(host, Shot("1b-empty"));
+        Note("1b-empty");
+        // the first search fetches the Ubuntu index
+        l.ShowForCapture(LibraryCardState.Searching, withPython, "mqtt");
+        await Settle(shell);
+        Save(host, Shot("1c-searching"));
+        // ② found
+        l.ShowForCapture(LibraryCardState.Results, withPython, "mqtt", found);
+        await Settle(shell);
+        Save(host, Shot("2-found"));
+        Note("2-found");
+        u.ShowForCapture(UtilityCardState.NotInstalled, stock);
+        l.ShowForCapture(LibraryCardState.Results, noPython, "mqtt", found);
+        await Settle(shell);
+        Save(host, Shot("2b-found-no-python"));
+        Note("2b-found-no-python");
+        u.ShowForCapture(UtilityCardState.Installed, python);
+        // ③ confirm: C/C++ and Python
+        l.ShowForCapture(LibraryCardState.Confirm, withPython, "mqtt", found, mosquitto);
+        await Settle(shell);
+        Save(host, Shot("3-confirm"));
+        Note("3-confirm");
+        l.ShowForCapture(LibraryCardState.Confirm, withPython, "mqtt", found, paho);
+        await Settle(shell);
+        Save(host, Shot("3b-confirm-python"));
+        Note("3b-confirm-python");
+        // ④ nothing prebuilt: compile the source? (no folder yet, a CMake folder, a ./configure folder; the tools the first time)
+        var mylib = new SourceFolder(@"D:\work\mylib", SourceKind.CMake, "mylib", "1.0.0", 0, 42);
+        var autolib = new SourceFolder(@"D:\work\autolib", SourceKind.Configure, "autolib", "", 12, 0);
+        l.ShowForCapture(LibraryCardState.Missing, withPython, "mylib", needsTools: true);
+        await Settle(shell);
+        Save(host, Shot("4-missing"));
+        Note("4-missing");
+        l.ShowForCapture(LibraryCardState.Missing, withPython, "mylib", source: mylib, needsTools: true);
+        await Settle(shell);
+        Save(host, Shot("4b-missing-source"));
+        Note("4b-missing-source");
+        l.ShowForCapture(LibraryCardState.Missing, withPython, "autolib", source: autolib, needsTools: false);
+        await Settle(shell);
+        Save(host, Shot("4c-missing-configure"));
+        Note("4c-missing-configure");
+        // ⑤ compiling (the mockup's 26 / 42), then a compile error
+        var built = new LibraryCandidate { Kind = LibraryKind.C, Name = "mylib", Version = "1.0.0", Summary = "직접 빌드", Build = mylib, IdOverride = "mylib" };
+        shell.BeginTask("mylib 컴파일 중");
+        l.ShowForCapture(LibraryCardState.Installing, withPython, "mylib", candidate: built, source: mylib, needsTools: true, steps: vm =>
+        {
+            vm.MarkForCapture("source", StepState.Ok, "확인됨");
+            vm.MarkForCapture("tools", StepState.Ok, "54 MB 받음");
+            vm.ProgressForCapture("configure", 0, 0);
+            vm.ProgressForCapture("compile", 26, 42);
+            vm.BuildLineForCapture("[25/42] Building CXX object CMakeFiles/mylib.dir/src/parser.cpp.o");
+            vm.BuildLineForCapture("[26/42] Building CXX object CMakeFiles/mylib.dir/src/codec.cpp.o");
+        });
+        await Settle(shell);
+        Save(host, Shot("5c-compiling"));
+        Note("5c-compiling");
+        shell.EndTask("준비됨");
+        l.ShowForCapture(LibraryCardState.Failed, withPython, "mylib", candidate: built, source: mylib, needsTools: false, failedStage: "compile",
+            error: "컴파일하지 못했어요.", help: "D:/work/mylib/src/codec.cpp:12:5: error: 'encode' was not declared in this scope 전체 내용은 로그에 있어요.", steps: vm =>
+            {
+                vm.MarkForCapture("source", StepState.Ok, "확인됨");
+                vm.ProgressForCapture("configure", 0, 0);
+                vm.ProgressForCapture("compile", 3, 42);
+                vm.MarkForCapture("compile", StepState.Bad, "3 / 42");
+                vm.BuildLineForCapture("FAILED: CMakeFiles/mylib.dir/src/codec.cpp.o");
+                vm.BuildLineForCapture("D:/work/mylib/src/codec.cpp:12:5: error: 'encode' was not declared in this scope");
+            });
+        await Settle(shell);
+        Save(host, Shot("5d-compile-failed"));
+        Note("5d-compile-failed");
+        shell.EndTask("준비됨");
+        // putting it there, and a library that turned out not to fit
+        l.ShowForCapture(LibraryCardState.Installing, withPython, "mqtt", found, mosquitto, steps: vm =>
+        {
+            vm.ProgressForCapture("download", 77_700, 77_700);
+            vm.MarkForCapture("fit", StepState.Ok, "glibc 2.34까지만 요구 · C++ 쓰지 않음");
+            vm.ProgressForCapture("upload", 41_000, 74_000);
+        });
+        await Settle(shell);
+        Save(host, Shot("5-installing"));
+        Note("5-installing");
+        l.ShowForCapture(LibraryCardState.Failed, withPython, "mqtt", found, mosquitto, error: "보드와 맞지 않아서 넣지 않았어요.",
+            help: "보드의 libssl.so.3보다 새 판을 요구해요: OPENSSL_3.0.9. 보드는 그대로예요.", steps: vm =>
+            {
+                vm.ProgressForCapture("download", 77_700, 77_700);
+                vm.ProgressForCapture("fit", 0, 0);
+                vm.MarkForCapture("fit", StepState.Bad, "");
+            });
+        await Settle(shell);
+        Save(host, Shot("5b-failed"));
+        Note("5b-failed");
+        // ⑥ what the app put on the board, a library compiled here among them ([다시 빌드])
+        l.ShowForCapture(LibraryCardState.Idle, Facts(true, installedMosq, installedMylib, installedPaho), flags: flags, buildSources: buildSources);
+        await Settle(shell);
+        Save(host, Shot("6-list"));
+        Note("6-list");
+        // 설정 › 구성 요소: the compile tools among the components (installed only when first needed)
+        shell.NavigateTo("settings");
+        await Settle(shell);
+        if (shell.CurrentPage is SettingsViewModel settings)
+        {
+            settings.ShowComponentsTab();
+            settings.OnShown();
+            await Settle(shell);
+            Save(host, Shot("7-components"));
+            notes.AddRange(shell.Components.Rows.Select(r => $"component {r.Id}: source={r.Source} required={r.RequiredText} download={r.DownloadText} contents=[{r.Contents}]"));
+        }
+        File.WriteAllLines(Path.Combine(outDir, prefix + ".txt"), notes);
+        return 0;
+    }
+
+    /// <summary>
+    /// <c>--board-libraries &lt;address&gt; [--search WORD] [--put NAME,NAME] [--build-source FOLDER] [--rebuild] [--remove]</c>:
+    /// the library card with the real board — what the app put there; <c>--search</c> finds a word; <c>--put</c> finds each
+    /// name and puts it on the board for real ([넣기] → [넣기 시작]); <c>--build-source</c> compiles that folder and puts it
+    /// there; <c>--rebuild</c> presses [다시 빌드] on each library built on this PC; <c>--remove</c> then takes every
+    /// library the app put there off again ([지우기]).
+    /// </summary>
+    private static async Task<int> BoardLibrariesAsync(ShellViewModel shell, ShellHost host, string outDir, string boardHost, string? search, string? put, string? build,
+        bool rebuild, bool remove, string prefix)
+    {
+        string Shot(string name) => Path.Combine(outDir, $"{prefix}-{name}.png");
+        var log = new List<string>();
+        shell.NavigateTo("board");
+        var page = (BoardViewModel)shell.CurrentPage!;
+        page.Host = boardHost;
+        await page.ConnectCommand.ExecuteAsync(null);
+        log.Add($"connect: connected={page.IsConnected} error=[{page.ConnectError}] runner={shell.Board.Agent?.RunnerVersion}");
+        if (!page.IsConnected)
+        {
+            File.WriteAllLines(Path.Combine(outDir, prefix + ".txt"), log);
+            return 1;
+        }
+        page.IsUtilitiesTab = true;
+        var u = page.Utilities;
+        var l = u.Libraries;
+        await u.Ready;
+        await Settle(shell);
+        Save(host, Shot("1-board"));
+        string State() => $"state={l.State} put=[{l.PutText}] problem=[{l.Problem}] error=[{l.ErrorTitle} {l.ErrorHelp}] python={l.HasPython} " +
+                          $"installed=[{string.Join(" | ", l.Installed.Select(r => $"{r.Info.Id}: {r.Title} · {r.Detail} · dirs={string.Join(',', r.Info.LibDirs)} · imports={string.Join(',', r.Info.Imports)} · flags={r.BuildFlags}"))}]";
+        string Results() => $"head=[{l.ResultsHead}] missing=[{l.MissingTitle}] results=[{string.Join(" | ", l.Results.Select(r => $"{r.Title} [{r.KindText}/{r.SourceText}] {r.FitText} · {r.Detail}"))}]";
+        log.Add($"board: {State()} glibc={l.Facts?.Glibc} gcc={l.Facts?.CxxGcc} sonames={l.Facts?.SoNames.Count} free={l.Facts?.FreeBytes}");
+        var shot = 2;
+        if (search is not null)
+        {
+            l.Query = search;
+            var started = DateTime.Now;
+            await l.SearchCommand.ExecuteAsync(null);
+            log.Add($"search '{search}' took {(DateTime.Now - started).TotalSeconds:0.0} s: {Results()}");
+            await Settle(shell);
+            Save(host, Shot($"{shot++}-found-{search}"));
+        }
+        foreach (var name in (put ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            l.Query = name;
+            await l.SearchCommand.ExecuteAsync(null);
+            log.Add($"search '{name}': {Results()}");
+            var row = l.Results.FirstOrDefault(r => r.Candidate.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (row is null)
+            {
+                log.Add($"put {name}: not among the results");
+                continue;
+            }
+            l.PutCommand.Execute(row);
+            await Settle(shell);
+            Save(host, Shot($"{shot++}-confirm-{name}"));
+            log.Add($"confirm {name}: download=[{l.DownloadText}] with=[{l.WithText}] onboard=[{l.OnBoardText}] fit=[{l.FitText}] where=[{l.WhereText}] " +
+                    $"register=[{l.RegisterText}] dev=[{l.DevelopmentText}] wantsDev={l.WantsDevelopment}");
+            var started = DateTime.Now;
+            var running = l.StartPutCommand.ExecuteAsync(null);
+            var shots = 0;
+            while (!running.IsCompleted)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(shots == 0 ? 1.5 : 3));
+                if (shots < 2 && l.State == LibraryCardState.Installing)
+                {
+                    await Settle(shell);
+                    Save(host, Shot($"{shot++}-putting-{name}-{++shots}"));
+                    log.Add($"putting {name}: {l.ChipText} steps=[{string.Join(" | ", l.Steps.Select(s => $"{s.Title} {s.State} {s.Right} {s.Detail}"))}]");
+                }
+            }
+            await running;
+            log.Add($"put {name} took {(DateTime.Now - started).TotalSeconds:0.0} s; steps=[{string.Join(" | ", l.Steps.Select(s => $"{s.Title} {s.State} {s.Right}"))}]");
+            await Settle(shell);
+            Save(host, Shot($"{shot++}-after-{name}"));
+            log.Add($"after {name}: {State()}");
+            if (l.State == LibraryCardState.Failed)
+                l.CloseErrorCommand.Execute(null);
+        }
+        // --build-source <folder>: ④ for the folder's name, the folder picked, [컴파일해서 넣기] → ⑤ → ⑥
+        if (build is not null)
+        {
+            var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(build)));
+            l.Query = name;
+            await l.SearchCommand.ExecuteAsync(null);
+            log.Add($"search '{name}': {Results()}");
+            if (l.State != LibraryCardState.Missing)
+                l.CompileInsteadCommand.Execute(null);
+            await Settle(shell);
+            Save(host, Shot($"{shot++}-missing-{name}"));
+            await l.PickSourceCommand.ExecuteAsync(null);
+            log.Add($"source: {l.SourcePathText} [{l.SourceKindText}] problem=[{l.SourceProblem}] tools={l.NeedsBuildTools} " +
+                    $"[{l.CxxPartText} · {l.CxxPartSize} · {l.BuildToolsDownloadText}]");
+            await Settle(shell);
+            Save(host, Shot($"{shot++}-source-{name}"));
+            var started = DateTime.Now;
+            var running = l.StartBuildCommand.ExecuteAsync(null);
+            var shots = 0;
+            string Steps() => string.Join(" | ", l.Steps.Select(s => $"{s.Title} {s.State} {s.Right} {s.Detail}"));
+            while (!running.IsCompleted)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(shots == 0 ? 1.0 : 2.5));
+                if (shots < 3 && l.State == LibraryCardState.Installing)
+                {
+                    await Settle(shell);
+                    Save(host, Shot($"{shot++}-building-{name}-{++shots}"));
+                    log.Add($"building {name}: {l.ChipText} steps=[{Steps()}] log=[{l.BuildLog2}] task=[{shell.TaskTitle} {shell.TaskDetail}]");
+                }
+            }
+            await running;
+            log.Add($"build {name} took {(DateTime.Now - started).TotalSeconds:0.0} s; steps=[{Steps()}] error=[{l.ErrorTitle} {l.ErrorHelp}] task=[{shell.TaskTitle} {shell.TaskDetail}]");
+            await Settle(shell);
+            Save(host, Shot($"{shot++}-after-build-{name}"));
+            log.Add($"after build {name}: {State()}");
+            if (l.State == LibraryCardState.Failed)
+                l.CloseErrorCommand.Execute(null);
+        }
+        // --rebuild: [다시 빌드] on each library built on this PC (the same source compiled again, the board's copy replaced)
+        if (rebuild)
+        {
+            foreach (var row in l.Installed.Where(r => r.CanRebuild).ToList())
+            {
+                var started = DateTime.Now;
+                await l.RebuildCommand.ExecuteAsync(row);
+                log.Add($"rebuild {row.Info.Id} took {(DateTime.Now - started).TotalSeconds:0.0} s; steps=[{string.Join(" | ", l.Steps.Select(s => $"{s.Title} {s.State} {s.Right}"))}] " +
+                        $"error=[{l.ErrorTitle} {l.ErrorHelp}] task=[{shell.TaskTitle} {shell.TaskDetail}]");
+                await Settle(shell);
+                Save(host, Shot($"{shot++}-rebuilt-{row.Info.Id}"));
+                log.Add($"after rebuild {row.Info.Id}: {State()}");
+                if (l.State == LibraryCardState.Failed)
+                    l.CloseErrorCommand.Execute(null);
+            }
+        }
+        if (remove)
+        {
+            foreach (var row in l.Installed.ToList())
+            {
+                await l.RemoveCommand.ExecuteAsync(row);
+                log.Add($"removed {row.Info.Id}: {State()}");
+            }
+            await Settle(shell);
+            Save(host, Shot($"{shot}-removed"));
+        }
+        shell.FlushLog();
+        log.AddRange(shell.Log.Select(x => "log: " + x.Text));
         await shell.Board.DisconnectAsync();
         File.WriteAllLines(Path.Combine(outDir, prefix + ".txt"), log);
         return 0;
@@ -1156,6 +2697,29 @@ internal static class ScreenCapture
         shell.FlushLog();
     }
 
+    /// <summary>
+    /// A confirm dialog as the window shows it: the screen under it dimmed, the card in its middle
+    /// (<see cref="Dialogs.ConfirmWindow"/> draws the same veil over the window).
+    /// </summary>
+    private static void SaveConfirm(FrameworkElement host, ConfirmRequest request, string path)
+    {
+        host.Measure(new Size(Width, Height));
+        host.Arrange(new Rect(0, 0, Width, Height));
+        host.UpdateLayout();
+        host.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        var k = StillScale;
+        var under = new RenderTargetBitmap((int)Math.Round(Width * k), (int)Math.Round(Height * k), 96 * k, 96 * k, PixelFormats.Pbgra32);
+        under.Render(host);
+        var stage = new System.Windows.Controls.Grid { Width = Width, Height = Height };
+        stage.Children.Add(new System.Windows.Controls.Image { Source = under, Stretch = Stretch.Fill });
+        stage.Children.Add(new System.Windows.Controls.Border { Background = Dialogs.ConfirmWindow.DimBrush });
+        // the window keeps this margin around the card for its shadow; the card sits in the middle of the window
+        stage.Children.Add(new Dialogs.ConfirmCard { DataContext = request, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(36, 26, 36, 46) });
+        Save(stage, path);
+        // the window itself reads (its XAML), without being shown
+        new Dialogs.ConfirmWindow(request, null).Close();
+    }
+
     private static void Save(FrameworkElement element, string path, double? scale = null)
     {
         element.Measure(new Size(Width, Height));
@@ -1193,7 +2757,7 @@ internal static class ScreenCapture
 
         var yolo = store.Create("yolov5m 데모", AppServices.AppVersion, "0.9.9", now);
         PresetCatalog.Find("pytorch-yolo-v5")!.ApplyTo(yolo);
-        yolo.Model = new ProjectModel { Source = @"E:\TOPST\yolov5m_extracted.onnx", Staged = "inputs/model/yolov5m_extracted.onnx", Format = "onnx", SizeBytes = 84_762_489 };
+        yolo.Model = new ProjectModel { Source = @"C:\models\yolov5m_extracted.onnx", Staged = "inputs/model/yolov5m_extracted.onnx", Format = "onnx", SizeBytes = 84_762_489 };
         yolo.Headline = new ProjectHeadline { InferenceTimeMs = 30.017, CompatibleLayers = 273, TotalLayers = 273, WeightBytes = 21_300_000, BuiltAt = now };
         store.Save(yolo, now);
     }

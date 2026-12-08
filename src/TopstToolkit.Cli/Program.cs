@@ -58,7 +58,7 @@ if (command == "install")
         options.Get("--lookup") is { } lookup ? [lookup] : [], options.Get("--pip-cache"));
     // all their downloads at once, then the engine and the board tools side by side (as Setup does); --one-by-one 1 as the app's screen
     var requested = options.Positional.ElementAtOrDefault(1) ?? TopstToolkit.Core.Components.ComponentCatalog.Engine;
-    var ids = requested == "all" ? catalog.Components.Select(c => c.Id).ToList() : [requested];
+    var ids = requested == "all" ? TopstToolkit.Core.Components.ComponentBatch.Everything(installer).ToList() : [requested];
     using var installCts = new CancellationTokenSource();
     Console.CancelKeyPress += (_, e) => { e.Cancel = true; installCts.Cancel(); };
     foreach (var id in ids)
@@ -157,11 +157,13 @@ if (command == "netso")
 
 if (command == "export")
 {
-    // TopstToolkit.Cli export <project id> <destination folder>   the board package of a built project, as 7 내보내기 makes it
+    // TopstToolkit.Cli export <project id> <destination folder> [--ort 1] [--board 0]
+    // The package of a built project, as 7 내보내기 makes it. --ort 1 adds onnxruntime\ (the model for ONNX Runtime, written
+    // first); --board 0 leaves the folder for tcnnapp out.
     var store = new TopstToolkit.Core.Projects.ProjectStore(session.Workspace);
     if (options.Positional.Count < 3 || store.Load(options.Positional[1]) is not { } built)
     {
-        Out("usage: export <project id in the workspace> <destination folder>");
+        Out("usage: export <project id in the workspace> <destination folder> [--ort 1] [--board 0]");
         return 2;
     }
     var packager = new TopstToolkit.Core.Export.BoardPackager(store, layout);
@@ -170,8 +172,28 @@ if (command == "export")
         Out("내보낼 수 없음: " + problem);
         return 1;
     }
-    var exported = packager.Export(built, new TopstToolkit.Core.Export.ExportOptions(Path.GetFullPath(options.Positional[2])));
-    Out($"내보냄 {exported.Root} · 파일 {exported.FileCount}개 · {exported.TotalBytes / 1048576.0:0.0} MB · net.so {(exported.HasNetSo ? "있음" : "없음")}");
+    var withOrt = options.Get("--ort") is "1" or "true";
+    var withBoard = options.Get("--board") is not ("0" or "false");
+    if (withOrt)
+    {
+        var ortWatch = Stopwatch.StartNew();
+        var ortWritten = await new ProjectBuilder(session, store).WriteOrtModelAsync(built, cts.Token);
+        if (!ortWritten.Success)
+        {
+            Out("ONNX Runtime용 모델을 쓸 수 없음: " + ortWritten.Problem + (ortWritten.Value?.Problems is { Count: > 0 } ortWhy ? " | " + string.Join(" | ", ortWhy) : ""));
+            logFile?.Dispose();
+            return 1;
+        }
+        var ortReport = ortWritten.Value!;
+        Out($"ONNX Runtime용 모델 {Path.GetFileName(ortWritten.Model)} · {ortReport.Bytes / 1048576.0:0.0} MB · 입력 {ortReport.Input?.Name} [{string.Join(", ", ortReport.Input?.Shape ?? [])}]" +
+            $" · NPU 출력 {ortReport.NpuOutputs.Count}개 · CPU 연산 {ortReport.Cpu?.Ops ?? 0}개 · {ortWatch.Elapsed.TotalSeconds:0.0}초" +
+            (ortReport.ExpectedProblem is { } ortNoExpected ? " · PC 계산 없음: " + ortNoExpected : ""));
+    }
+    var exported = packager.Export(built, new TopstToolkit.Core.Export.ExportOptions(Path.GetFullPath(options.Positional[2]),
+        WithBoardFolder: withBoard, WithOrtModel: withOrt));
+    Out($"내보냄 {exported.Root} · 파일 {exported.FileCount}개 · {exported.TotalBytes / 1048576.0:0.0} MB" +
+        (exported.BoardFolder is null ? "" : $" · net.so {(exported.HasNetSo ? "있음" : "없음")}") +
+        (exported.Ort is null ? "" : $" · onnxruntime\\{Path.GetFileName(exported.Ort.Model)}"));
     logFile?.Dispose();
     return 0;
 }
@@ -400,7 +422,7 @@ if (command == "zoo")
 
 if (command == "project")
 {
-    // TopstToolkit.Cli project <model file> [--force-output A,B] [--preset <id>]
+    // TopstToolkit.Cli project <model file> [--force-output A,B] [--preset <id>] [--way basic|ort] [--no-build 1]
     // The same path the app takes: create a project, import the model (inspect + guess the family), build, build again
     // (the second build must reuse every stage). --preset takes the place of the guess, as picking another kind on the
     // model screen does (generic-unknown: a cut model whose part behind the cut becomes board code, design §5.8).
@@ -427,8 +449,42 @@ if (command == "project")
         store.Save(project);
         Out($"  프리셋: {preset.Id} (추정 대신)");
     }
+    if (project.Model?.Check is { } checkRecord)
+    {
+        Out($"  점검: {checkRecord.Outcome}{(checkRecord.BlockedReason is { } why ? " (" + why + ")" : "")} · {checkRecord.ElapsedSec:0.0} s · 변환기 {checkRecord.Rounds}번" +
+            (checkRecord.BadTypes.Count > 0 ? $" · 읽다 멈춘 연산 {string.Join(", ", checkRecord.BadTypes)}" : "") +
+            (checkRecord.ErrorTitle is { } title ? $" · {title} {checkRecord.ErrorDetail}" : ""));
+        if (checkRecord.Split is { } s)
+            Out($"  나누기: NPU 연산 {s.NpuOps}개 · CPU 연산 {s.CpuOps}개 · 나뉘는 곳 {s.Handovers}개 · NPU 몫 {s.NpuShare:P0} · CPU 약 {s.CpuMs} ms " +
+                $"(전부 CPU면 {checkRecord.AllCpuMs} ms) · 학습된 층 {(s.CpuHasLearned ? "CPU 쪽에 있음" : "없음")} · " +
+                string.Join(", ", s.Blocking.Select(b => $"{b.Op} {b.Count}곳{(b.Middle ? " 중간" : " 끝")}")));
+    }
     if (project.Model?.Cut is { } cut)
-        Out($"  자른 곳: {string.Join(", ", cut.Nodes)} (decoder {cut.Decoder ?? "없음"})");
+        Out($"  자른 곳: {string.Join(", ", cut.Nodes)} (decoder {cut.Decoder ?? "없음"}{(cut.Split ? " · 나누기" : "")} · CPU 연산 {cut.CpuOps}개 약 {cut.CpuMs} ms" +
+            (cut.BoardCodeGaps is { Count: > 0 } gaps ? $" · C로 못 옮기는 연산 {string.Join(", ", gaps)}" : "") + ")");
+    if (project.Model is { } imported)
+    {
+        Out($"  실행 방법: 추천 {TopstToolkit.Core.Projects.RunWays.Recommended(imported) ?? "없음"} · 기본 {(TopstToolkit.Core.Projects.RunWays.CanBasic(imported) ? "가능" : "안 됨")}" +
+            $" · ONNX Runtime {(TopstToolkit.Core.Projects.RunWays.CanOrt(imported) ? "가능" : "안 됨")}");
+        // --way: what the model screen's choice does ("ort" is also the yes to the proposal for a split model)
+        if (options.Get("--way") is { } way)
+        {
+            imported.RunWay = way == "ort" ? TopstToolkit.Core.Projects.RunWays.Ort : TopstToolkit.Core.Projects.RunWays.Basic;
+            store.Save(project);
+            Out($"  실행 방법: {TopstToolkit.Core.Projects.RunWays.Name(TopstToolkit.Core.Projects.RunWays.Of(imported))} (--way {way})");
+        }
+        if (!imported.IsReady)
+        {
+            Out($"  ! 이대로는 다음 단계로 갈 수 없습니다 (자를 곳 {imported.NeedsCut} · 막힘 {imported.IsBlocked} · 실행 방법 {imported.NeedsWay})");
+            logFile?.Dispose();
+            return 1;
+        }
+    }
+    if (options.Get("--no-build") is "1" or "true")
+    {
+        logFile?.Dispose();
+        return 0;
+    }
     Out($"  설정: task={project.Task} numClass={project.Options.Convert.NumClass} yolo={project.Options.Convert.YoloVersion} order={project.Options.Convert.OutputOrder} " +
         $"post={project.Options.Convert.PostProcess} labels={project.Options.Labels.Set} letterbox={project.Options.Convert.Letterbox}");
     if (options.Get("--force-output") is { } forced)
@@ -454,6 +510,8 @@ if (command == "project")
             Out($"    net.so: {string.Join(" · ", netso.Facts.Select(f => f.Key + "=" + f.Value))}");
         if (project.Steps.TryGetValue(ProjectBuilder.TailEvalStep, out var tailEval))
             Out($"    잘라낸 구간 PC 계산: {tailEval.Status} {tailEval.ErrorTitle}");
+        if (project.Steps.TryGetValue(ProjectBuilder.OrtStep, out var ortStep))
+            Out($"    ONNX Runtime용 모델: {ortStep.Status} {string.Join(", ", ortStep.Outputs)} {ortStep.ErrorTitle}");
         foreach (var r in outcome.Results.Take(2))
             Out("    " + (r.Parsed?.Kind == TopstToolkit.Engine.Parsing.SimResultKind.Detection
                 ? string.Join(", ", r.Parsed.Detections.Select(d => $"{d.Label} {d.ScorePercent:0.0}%"))
@@ -463,7 +521,7 @@ if (command == "project")
     return ok ? 0 : 1;
 }
 
-var models = options.Get("--models") ?? @"E:\TOPST\tc-nn-toolkit\tc-nn-toolkit\input_networks";
+var models = options.Get("--models") ?? Environment.GetEnvironmentVariable("TOPST_INPUT_NETWORKS") ?? "input_networks";
 var which = options.Positional.ElementAtOrDefault(1) ?? "all";
 string[] names = which switch
 {

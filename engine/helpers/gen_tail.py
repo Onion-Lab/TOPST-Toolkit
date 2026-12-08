@@ -5,7 +5,7 @@
                        (--layers-json <read_enlight.json> | --layers <file> | --dump-dir <folder>)
                        --c-out <tail.c> [--title <name>]
 
-The toolkit's full layer names (<Kind>_<n>___<operator name>) connect the cut operators of the ONNX file to the
+The toolkit's full layer names (<Kind>_<n>__<operator name>) connect the cut operators of the ONNX file to the
 output tensors of network.h. They come from the answer of read_enlight.py for the quantized network
 (--layers-json, what the app uses: the names are known before anything has been simulated), from a text file with
 one name per line (--layers), or from the names of the *.oa.bin files of an INT8 dump (--dump-dir).

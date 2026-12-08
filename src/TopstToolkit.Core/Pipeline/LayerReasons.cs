@@ -40,7 +40,9 @@ public static partial class LayerReasons
         return d;
     }
 
-    [GeneratedRegex("not supported in ENLIGHT NPU", RegexOptions.IgnoreCase)]
+    // the converter's list: "… not supported in ENLIGHT NPU"; its reader, which stops at the first unknown type: "not
+    // supported layer (MatMul)" (the check of a split model keeps that line)
+    [GeneratedRegex(@"not supported in ENLIGHT NPU|not supported layer \(", RegexOptions.IgnoreCase)]
     private static partial Regex NotSupported();
 
     // dim:2 not the same as 1. / dim:-1 not the same as 1.

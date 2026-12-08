@@ -72,6 +72,10 @@ public partial class ConfigViewModel : ObservableObject, IPageViewModel
     [ObservableProperty] private string _preprocessHelp = "";
     [ObservableProperty] private bool _usesPictures = true;
 
+    // ---- a model that runs only with ONNX Runtime (design §11): its outputs are the model's own, so the kind stays 기타
+    [ObservableProperty] private bool _canChangeKind = true;
+    [ObservableProperty] private string _kindNote = "";
+
     // ---- the file the box maths needs (grid, anchor) or the Darknet weights: made by the app or found next to the
     //      model, so the page asks for it only when the preset needs one and the project has none
     [ObservableProperty] private bool _needsCompanion;
@@ -116,6 +120,17 @@ public partial class ConfigViewModel : ObservableObject, IPageViewModel
             IsAutoFilled = IsRecommended;
             GuessTitle = IsRecommended ? "모델을 살펴보고 채웠어요." : "직접 고른 설정이에요.";
             GuessReason = IsRecommended ? guess.Reason + " 맞는지 확인만 하면 됩니다." : "모델에서 읽은 추정은 다음과 같아요: " + guess.Reason;
+            var split = _project.Model is { } splitModel && RunWays.IsSplit(splitModel);
+            // an Ultralytics detection model: the app reads boxes from its outputs, with the names in its file
+            var boxes = split ? ModelBoxes.Of(_services.Projects, _project) : null;
+            CanChangeKind = !split;
+            KindNote = !split ? ""
+                : boxes is null ? "ONNX Runtime으로 실행하는 모델이라 박스 계산 설정이 없어요. 모델 안의 계산을 그대로 씁니다."
+                : $"ONNX Runtime으로 실행하는 모델이라 박스 계산 설정이 없어요. 앱이 모델 출력에서 상자를 읽어 그리고, 클래스 이름 {boxes.Names.Count}개는 모델 파일에 있는 것을 써요.";
+            if (split)
+                (GuessTitle, GuessReason) = ("ONNX Runtime으로 실행하는 모델이에요.", boxes is null
+                    ? "출력값은 모델 안의 계산 그대로 나와요. 사진 전처리 값이 맞는지만 확인해 주세요."
+                    : "출력값은 모델 안의 계산 그대로 나오고, 앱이 그 안의 상자를 그려요. 사진 전처리 값이 맞는지만 확인해 주세요.");
 
             var c = _project.Options.Convert;
             var preset = PresetCatalog.Find(_project.Preset);

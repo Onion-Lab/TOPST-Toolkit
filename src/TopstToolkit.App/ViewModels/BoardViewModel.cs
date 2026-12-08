@@ -44,6 +44,13 @@ public partial class BoardViewModel : ObservableObject, IPageViewModel
         Run = new BoardRunViewModel(services, shell, this);
         Manage = new BoardManageViewModel(services, shell, this);
         Utilities = new BoardUtilitiesViewModel(services, shell);
+        // the card's [실행 탭에서 돌려 보기] opens 실행 the ONNX Runtime way. (What the card learns about ONNX Runtime on
+        // the board it tells the connection itself: 실행 and 7 내보내기 follow that.)
+        Utilities.Ort.RunRequested += (_, _) =>
+        {
+            ShowRunTab();
+            Run.ShowOrtWay();
+        };
         _host = services.Settings.BoardHost ?? "";
         _user = services.Settings.BoardUser is { Length: > 0 } user ? user : "root";
         Board.StatusChanged += (_, _) => OnBoardChanged();
@@ -57,6 +64,8 @@ public partial class BoardViewModel : ObservableObject, IPageViewModel
 
     public void OnShown()
     {
+        // somebody who came for 유틸리티 says so after this (ShowUtilitiesTab)
+        _utilitiesAfterConnect = false;
         OnBoardChanged();
         if (!Board.IsConnected && !_scannedOnce)
             _ = ScanAsync();
@@ -168,7 +177,13 @@ public partial class BoardViewModel : ObservableObject, IPageViewModel
             ConnectProgress = "연결하는 중…";
             await Board.ConnectAsync(target);
             _shell.PostLog($"보드 {target.Address} 연결 · 실행기 {Board.Agent?.RunnerVersion}");
-            IsStatusTab = true;
+            if (!_utilitiesAfterConnect)
+                IsStatusTab = true;
+            else if (IsUtilitiesTab)
+                _ = Utilities.RefreshAsync(); // the tab is the one of the connection before: what this board has is read
+            else
+                IsUtilitiesTab = true;
+            _utilitiesAfterConnect = false;
             Run.OnShown();
         }
         catch (BoardException ex)
@@ -273,6 +288,25 @@ public partial class BoardViewModel : ObservableObject, IPageViewModel
     {
         IsStatusTab = IsManageTab = IsUtilitiesTab = false;
         IsRunTab = true;
+    }
+
+    /// <summary>The user came for 유틸리티 before a board was connected: that tab shows as soon as one is.</summary>
+    private bool _utilitiesAfterConnect;
+
+    /// <summary>
+    /// "보드 › 유틸리티에서 설치" of 7 내보내기, right after it opened this page: the tab where ONNX Runtime is put on the
+    /// board. Without a board the page shows how to connect first, and the tab comes right after the connection.
+    /// </summary>
+    public void ShowUtilitiesTab()
+    {
+        if (!Board.IsConnected)
+        {
+            _utilitiesAfterConnect = true;
+            return;
+        }
+        _utilitiesAfterConnect = false;
+        // when the tab was showing already, the page read it again as it was opened (OnShown)
+        IsUtilitiesTab = true;
     }
 
     // ---------------------------------------------------------------- header

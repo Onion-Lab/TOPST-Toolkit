@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
+using TopstToolkit.Core.Board;
 using TopstToolkit.Core.Pipeline;
 using TopstToolkit.Core.Presets;
 using TopstToolkit.Core.Projects;
@@ -15,12 +17,29 @@ namespace TopstToolkit.Core.Export;
 /// <param name="Destination">Folder the package folder is created in. May contain Korean or spaces: the toolkit never reads it.</param>
 /// <param name="IncludeRuntimeSource">Add the C runtime sources so <c>net.so</c> can be rebuilt by hand.</param>
 /// <param name="Zip">Also write <c>&lt;package&gt;.zip</c> next to the folder.</param>
-public sealed record ExportOptions(string Destination, bool IncludeRuntimeSource = true, bool IncludeProjectFile = true, bool Zip = false);
+/// <param name="WithBoardFolder">The folder <c>tcnnapp</c> and C programs use (<c>&lt;name&gt;_quantized</c>), with what belongs to it.</param>
+/// <param name="WithOrtModel">
+/// <c>onnxruntime\</c>: the model for ONNX Runtime with its example (design §11). The project must hold that model
+/// already (<see cref="ProjectBuilder.WriteOrtModelAsync"/>, called right before the export).
+/// </param>
+public sealed record ExportOptions(string Destination, bool IncludeRuntimeSource = true, bool IncludeProjectFile = true, bool Zip = false,
+    bool WithBoardFolder = true, bool WithOrtModel = false);
 
 /// <param name="Root">The package folder.</param>
-/// <param name="BoardFolder">The folder inside it that is copied to the board (<c>&lt;name&gt;_quantized</c>).</param>
-public sealed record ExportResult(string Root, string BoardFolder, string ReadmePath, int FileCount, long TotalBytes,
-    bool HasNetSo, bool HasSampleInput, string? ZipPath);
+/// <param name="BoardFolder">The folder inside it that is copied to the board (<c>&lt;name&gt;_quantized</c>); null when it was not asked for.</param>
+/// <param name="Ort">What <c>onnxruntime\</c> holds; null when it was not asked for.</param>
+public sealed record ExportResult(string Root, string? BoardFolder, string ReadmePath, int FileCount, long TotalBytes,
+    bool HasNetSo, bool HasSampleInput, string? ZipPath, OrtPackage? Ort = null);
+
+/// <summary><c>onnxruntime\</c> of a package: the folder that goes to a board with ONNX Runtime.</summary>
+/// <param name="Model">The model file (<c>&lt;name&gt;_npu.onnx</c>).</param>
+/// <param name="HasSampleInput">The check picture is there as the bytes the model takes (<see cref="OrtFiles.SampleInput"/>).</param>
+/// <param name="HasExpected">What the PC computed for that picture is there (<see cref="OrtFiles.SampleOutput"/>).</param>
+/// <param name="HasLabels">The class names are there, for the example of a classification model or of a model that gives boxes by itself.</param>
+/// <param name="Report">What was written: the names and shapes a program needs.</param>
+/// <param name="Objects">The example prints the objects the model found (<see cref="ModelBoxes"/>); null when it does not.</param>
+public sealed record OrtPackage(string Folder, string Model, long ModelBytes, string Example, bool HasSampleInput, bool HasExpected,
+    bool HasLabels, OrtModelReport Report, OrtExample.ObjectPrint? Objects = null);
 
 /// <summary>
 /// Step 7 "내보내기": lays the build outputs out the way the official TOPST procedure expects (design §5.6), so the
@@ -46,11 +65,58 @@ public sealed class BoardPackager(ProjectStore store, EngineLayout? layout)
     {
         if (Problem(project) is { } problem)
             throw new InvalidOperationException(problem);
+        if (!options.WithBoardFolder && !options.WithOrtModel)
+            throw new InvalidOperationException("보드에서 쓰는 방법을 하나는 골라 주세요.");
         var time = now ?? DateTimeOffset.Now;
         var paths = BuildPaths.For(store, project)!;
         var folders = store.FoldersOf(project);
+        // looked at before the package folder is made, so that an export that cannot be made leaves nothing behind
+        var ortReport = options.WithOrtModel ? OrtModelOf(folders, paths) : null;
 
         var root = PrepareRoot(options.Destination, SafeFolderName(project.Name, paths.Stem));
+        var labels = LabelsOf(project);
+        if (labels is not null)
+            File.Copy(labels, Path.Combine(root, "labels.txt"), overwrite: true);
+
+        var board = options.WithBoardFolder ? PackBoardFolder(project, options, paths, folders, root) : null;
+        var ort = ortReport is null ? null : PackOrt(project, paths, folders, root, ortReport, labels);
+
+        if (options.IncludeProjectFile)
+            File.Copy(Path.Combine(folders.Root, ProjectStore.FileName), Path.Combine(root, ProjectStore.FileName), overwrite: true);
+
+        var readme = Path.Combine(root, "README.md");
+        File.WriteAllText(readme, BuildReadme(project, paths, board?.HasNetSo ?? false, board?.HasSample ?? false, labels, time,
+            board?.FastSource is { } fast ? Path.GetFileName(fast) : null, board?.HasBoardCheck ?? false,
+            board is not null && options.IncludeRuntimeSource, board?.Tail, board?.HasTailCheck ?? false, ort, board is not null, options.IncludeProjectFile),
+            new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(root, MarkerFile), "TOPST Toolkit export\n", new UTF8Encoding(false));
+
+        string? zip = null;
+        if (options.Zip)
+        {
+            zip = root + ".zip";
+            if (File.Exists(zip))
+                File.Delete(zip);
+            ZipFile.CreateFromDirectory(root, zip, CompressionLevel.Optimal, includeBaseDirectory: true);
+        }
+
+        var files = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).Select(f => new FileInfo(f)).ToList();
+        project.Headline.ExportedAt = time;
+        store.Save(project, time);
+        return new ExportResult(root, board?.Folder, readme, files.Count, files.Sum(f => f.Length), board?.HasNetSo ?? false,
+            board?.HasSample ?? false, zip, ort);
+    }
+
+    /// <summary>What <see cref="PackBoardFolder"/> put into a package.</summary>
+    private sealed record BoardPart(string Folder, bool HasNetSo, bool HasSample, string? FastSource, bool HasBoardCheck,
+        TailGeneration? Tail, bool HasTailCheck);
+
+    /// <summary>
+    /// The folder that goes to the board for <c>tcnnapp</c> and C programs, and what belongs to it: the C sources of
+    /// <c>net.so</c> (<c>runtime\</c>) and what checks the app's own code on a board (<c>board-check\</c>).
+    /// </summary>
+    private BoardPart PackBoardFolder(ProjectFile project, ExportOptions options, BuildPaths paths, ProjectWorkspace folders, string root)
+    {
         var board = Directory.CreateDirectory(Path.Combine(root, Path.GetFileName(paths.CodeDir))).FullName;
 
         // everything the compiler wrote (decision D5 "전부 포함"), plus net.so when it was built
@@ -60,20 +126,11 @@ public sealed class BoardPackager(ProjectStore store, EngineLayout? layout)
 
         // NPU input of the first check picture: tcnputestapp reads sample/input.ia.bin
         var hasSample = false;
-        if (Directory.Exists(paths.Int8DumpDir))
+        if (ProjectBuilder.FirstDumpOf(paths) is { } dump)
         {
-            var dump = Directory.EnumerateDirectories(paths.Int8DumpDir).OrderBy(d => d, StringComparer.OrdinalIgnoreCase)
-                .Select(d => Path.Combine(d, "input.ia.bin")).FirstOrDefault(File.Exists);
-            if (dump is not null)
-            {
-                File.Copy(dump, Path.Combine(Directory.CreateDirectory(Path.Combine(board, "sample")).FullName, "input.ia.bin"), overwrite: true);
-                hasSample = true;
-            }
+            File.Copy(Path.Combine(dump, "input.ia.bin"), Path.Combine(Directory.CreateDirectory(Path.Combine(board, "sample")).FullName, "input.ia.bin"), overwrite: true);
+            hasSample = true;
         }
-
-        var labels = LabelsOf(project);
-        if (labels is not null)
-            File.Copy(labels, Path.Combine(root, "labels.txt"), overwrite: true);
 
         // the app's fast post-processing, when net.so was built with it: its source next to the toolkit's, how to
         // build it by hand, and the script that compares the two on a board
@@ -102,29 +159,66 @@ public sealed class BoardPackager(ProjectStore store, EngineLayout? layout)
             hasBoardCheck = true;
         }
         var hasTailCheck = tail is { Ok: true } && layout is not null && PackTailCheck(tail, folders, paths, layout, root);
+        return new BoardPart(board, hasNetSo, hasSample, fastSource, hasBoardCheck, tail is { Ok: true } ? tail : null, hasTailCheck);
+    }
 
-        if (options.IncludeProjectFile)
-            File.Copy(Path.Combine(folders.Root, ProjectStore.FileName), Path.Combine(root, ProjectStore.FileName), overwrite: true);
+    /// <summary>The folder of a package that goes to a board with ONNX Runtime.</summary>
+    public const string OrtFolder = "onnxruntime";
 
-        var readme = Path.Combine(root, "README.md");
-        File.WriteAllText(readme, BuildReadme(project, paths, hasNetSo, hasSample, labels, time,
-            fastSource is null ? null : Path.GetFileName(fastSource), hasBoardCheck, options.IncludeRuntimeSource, tail is { Ok: true } ? tail : null, hasTailCheck),
-            new UTF8Encoding(false));
-        File.WriteAllText(Path.Combine(root, MarkerFile), "TOPST Toolkit export\n", new UTF8Encoding(false));
+    /// <summary>
+    /// The model for ONNX Runtime the project holds for what is built now, as its helper described it. Throws when there
+    /// is none or it is older than the compiled network: the caller writes it right before it exports
+    /// (<see cref="ProjectBuilder.WriteOrtModelAsync"/>), so this only catches a caller that did not.
+    /// </summary>
+    private static OrtModelReport OrtModelOf(ProjectWorkspace folders, BuildPaths paths)
+    {
+        var model = Path.Combine(folders.OrtDir, OrtFiles.ModelName(paths.Stem));
+        if (OrtFiles.LoadReport(folders.OrtDir) is not { Ok: true, Input.Shape.Count: 4 } report || !File.Exists(model)
+            || File.GetLastWriteTimeUtc(model) < File.GetLastWriteTimeUtc(Path.Combine(paths.CodeDir, "npu_cmd.bin")))
+            throw new InvalidOperationException("ONNX Runtime용 모델이 아직 없어요.");
+        return report;
+    }
 
-        string? zip = null;
-        if (options.Zip)
+    /// <summary>
+    /// <c>onnxruntime\</c>: the model the project holds for ONNX Runtime, the check picture as its input, what the PC
+    /// computed for that picture, and the example that runs them on a board.
+    /// </summary>
+    private OrtPackage PackOrt(ProjectFile project, BuildPaths paths, ProjectWorkspace folders, string root, OrtModelReport report, string? labels)
+    {
+        var to = Directory.CreateDirectory(Path.Combine(root, OrtFolder)).FullName;
+        var name = OrtFiles.ModelName(paths.Stem);
+        var model = Path.Combine(to, name);
+        File.Copy(Path.Combine(folders.OrtDir, name), model, overwrite: true);
+
+        bool Bring(string file)
         {
-            zip = root + ".zip";
-            if (File.Exists(zip))
-                File.Delete(zip);
-            ZipFile.CreateFromDirectory(root, zip, CompressionLevel.Optimal, includeBaseDirectory: true);
+            var from = Path.Combine(folders.OrtDir, file);
+            if (!File.Exists(from))
+                return false;
+            File.Copy(from, Path.Combine(to, file), overwrite: true);
+            return true;
         }
+        var hasSample = report.Sample is not null && Bring(OrtFiles.SampleInput);
+        var hasExpected = hasSample && report.Expected is not null && Bring(OrtFiles.SampleOutput);
 
-        var files = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).Select(f => new FileInfo(f)).ToList();
-        project.Headline.ExportedAt = time;
-        store.Save(project, time);
-        return new ExportResult(root, board, readme, files.Count, files.Sum(f => f.Length), hasNetSo, hasSample, zip);
+        // the example of a classification model prints the five classes it found, with their names when it has them; that
+        // of a model that gives boxes by itself the objects it found, with the names its file has (the user's request of
+        // 2026-12-09)
+        var topFive = project.Task == "class";
+        var boxes = topFive ? null : ModelBoxes.Of(store, project);
+        var objects = OrtExample.ObjectsOf(boxes, report, project.Options.Compile.ThConf, project.Options.Compile.ThIou);
+        var hasLabels = topFive && labels is not null;
+        if (hasLabels)
+            File.Copy(labels!, Path.Combine(to, OrtFiles.Labels), overwrite: true);
+        else if (objects is not null)
+        {
+            // one name a line, as the board reads it
+            File.WriteAllText(Path.Combine(to, OrtFiles.Labels), string.Concat(boxes!.Names.Select(n => n.ReplaceLineEndings(" ") + "\n")), new UTF8Encoding(false));
+            hasLabels = true;
+        }
+        var example = Path.Combine(to, OrtExample.FileName);
+        File.WriteAllText(example, OrtExample.Build(report, name, project.Versions.App, project.Options.Convert.Letterbox, topFive, objects), new UTF8Encoding(false));
+        return new OrtPackage(to, model, new FileInfo(model).Length, example, hasSample, hasExpected, hasLabels, report, objects);
     }
 
     /// <summary>The toolkit label file the project was built with, or null (no labels).</summary>
@@ -152,7 +246,7 @@ public sealed class BoardPackager(ProjectStore store, EngineLayout? layout)
         if (!Directory.Exists(dump))
             return false;
         var dumpFiles = tail.Inputs.Select(i => i.Npu?.Name).OfType<string>()
-            .Select(name => Directory.EnumerateFiles(dump, name + "___*.oa.bin").Concat(Directory.EnumerateFiles(dump, name + ".oa.bin")).FirstOrDefault())
+            .Select(name => Directory.EnumerateFiles(dump, name + "__*.oa.bin").Concat(Directory.EnumerateFiles(dump, name + ".oa.bin")).FirstOrDefault())
             .ToList();
         var pc = TailFiles.PcFolder(folders.TailDir, picture);
         var expectFiles = run.Outputs.Select(o => Path.Combine(pc, o.Index.ToString(CultureInfo.InvariantCulture) + ".bin")).ToList();
@@ -201,8 +295,11 @@ public sealed class BoardPackager(ProjectStore store, EngineLayout? layout)
     /// <param name="fastSource">File name of the fast post-processing source <c>net.so</c> was built with, or null.</param>
     /// <param name="tail">What was generated for the part behind the cut when <c>net.so</c> was built with it, or null.</param>
     /// <param name="hasTailCheck">The package holds <c>board-check\</c> for the generated tail code.</param>
+    /// <param name="ort">What the package holds for ONNX Runtime (<c>onnxruntime\</c>), or null.</param>
+    /// <param name="hasBoardFolder">The package holds the folder for <c>tcnnapp</c>; false in a package for ONNX Runtime only.</param>
     public string BuildReadme(ProjectFile project, BuildPaths paths, bool hasNetSo, bool hasSample, string? labelsFile, DateTimeOffset now,
-        string? fastSource = null, bool hasBoardCheck = false, bool hasRuntimeSource = true, TailGeneration? tail = null, bool hasTailCheck = false)
+        string? fastSource = null, bool hasBoardCheck = false, bool hasRuntimeSource = true, TailGeneration? tail = null, bool hasTailCheck = false,
+        OrtPackage? ort = null, bool hasBoardFolder = true, bool hasProjectFile = true)
     {
         var inv = CultureInfo.InvariantCulture;
         var boardName = Path.GetFileName(paths.CodeDir);
@@ -219,42 +316,10 @@ public sealed class BoardPackager(ProjectStore store, EngineLayout? layout)
         b.AppendLine();
         b.AppendLine($"TOPST Toolkit {project.Versions.App}으로 {now.ToLocalTime():yyyy-MM-dd HH:mm}에 만들었습니다. (ENLIGHT SDK {project.Versions.Sdk})");
         b.AppendLine();
-        b.AppendLine("## 보드에서 실행하기");
-        b.AppendLine();
-        b.AppendLine($"1. `{boardName}` 폴더를 통째로 보드에 복사합니다.");
-        b.AppendLine();
-        b.AppendLine("   ```");
-        b.AppendLine($"   scp -r {boardName}/ root@<보드 IP>:/home/root");
-        b.AppendLine("   ```");
-        b.AppendLine();
-        b.AppendLine("2. 보드에서 실행합니다.");
-        b.AppendLine();
-        b.AppendLine("   ```");
-        b.AppendLine($"   tcnnapp -n {boardName}/");
-        b.AppendLine("   ```");
-        b.AppendLine();
-        b.AppendLine($"   추론 시간만 재려면 `tcnputestapp -n {boardName}/` 를 씁니다." +
-                     (hasSample ? " 이 패키지의 `sample/input.ia.bin`(결과 확인용 사진)을 입력으로 씁니다." : ""));
-        b.AppendLine();
-        // verified on a TOPST AI-G board on 2026-11-22 (design §5.8): file in, file out, no camera and no display
-        b.AppendLine("   카메라와 화면 없이 사진 한 장으로 확인할 수도 있습니다. 입력과 출력은 PNG 파일이고, 추론을 한 번 한 뒤 메뉴에서 `x`를 누르면 끝납니다. 결과 그림에 상자와 추론 시간이 그려집니다.");
-        b.AppendLine();
-        b.AppendLine("   ```");
-        b.AppendLine($"   tcnnapp -n {boardName}/ -i file -p 사진.png -o file -P 결과.png");
-        b.AppendLine("   ```");
-        b.AppendLine();
-        b.AppendLine($"   `tcnnapp`이 실제로 읽는 파일은 `{boardName}/`의 `net.so`, `npu_cmd.bin`, `quantized_network.bin` 세 개입니다 (`tcnputestapp`은 `sample/input.ia.bin`도 씁니다). 보드의 저장 공간이 모자라면 이것들만 복사해도 됩니다.");
-        b.AppendLine();
-        if (!hasNetSo)
-        {
-            b.AppendLine("> **`net.so`가 들어 있지 않습니다.** 이 PC에 보드 도구(Arm 크로스 컴파일러)가 없어서 만들지 못했습니다. 보드에서 모델을 쓰려면 `net.so`가 필요합니다.");
-            b.AppendLine("> TOPST Toolkit의 설정 › 구성 요소에서 보드 도구를 설치한 뒤 다시 빌드하거나, Linux에서 직접 만듭니다:");
-            b.AppendLine(">");
-            b.AppendLine($"> 1. `{boardName}/network.h`와 `{boardName}/post_process.c`를 `runtime/`에 복사");
-            b.AppendLine("> 2. Arm GNU-A 9.2-2019.12 (`aarch64-none-linux-gnu`) 툴체인으로 `runtime/`에서 `make`");
-            b.AppendLine($"> 3. 만들어진 `net.so`를 `{boardName}/`에 복사");
-            b.AppendLine();
-        }
+        if (hasBoardFolder)
+            AppendBoardRun(b, boardName, hasNetSo, hasSample);
+        if (ort is not null)
+            AppendOrtRun(b, project, ort, hasBoardFolder);
 
         b.AppendLine("## 모델");
         b.AppendLine();
@@ -269,7 +334,8 @@ public sealed class BoardPackager(ProjectStore store, EngineLayout? layout)
             b.AppendLine($"| 이미지 전처리 | (픽셀 ÷ 255 − mean) ÷ std · mean {Nums(c.Mean)} · std {Nums(c.Std)} · RGB |");
             b.AppendLine($"| 비율 유지 (letterbox) | {(c.Letterbox ? "켬 — 사진을 늘이지 않고 여백을 채워 입력 크기에 맞춥니다" : "끔 — 사진을 입력 크기로 늘입니다")} |");
         }
-        if (isDetection)
+        // the box maths and its two thresholds are in net.so: nothing a package for ONNX Runtime only has
+        if (isDetection && hasBoardFolder)
         {
             b.AppendLine($"| 후처리 | {preset?.Family ?? "검출"}{(c.PostProcess is { } pp ? $" · `{Path.GetFileName(pp)}`" : "")} — `net.so` 안에서 박스를 계산합니다" +
                          (fastSource is null ? "" : " (TOPST Toolkit의 빠른 코드, 아래 \"박스 계산 코드\")") + " |");
@@ -284,7 +350,6 @@ public sealed class BoardPackager(ProjectStore store, EngineLayout? layout)
             b.AppendLine($"| NPU 호환 레이어 | {ok} / {total} |");
         b.AppendLine($"| 캘리브레이션 | {CalibrationText(project)} |");
         b.AppendLine();
-
         if (fastSource is not null)
         {
             b.AppendLine("## 박스 계산 코드");
@@ -396,7 +461,9 @@ public sealed class BoardPackager(ProjectStore store, EngineLayout? layout)
             b.AppendLine();
         }
 
-        if (perf is not null)
+        // ONNX Runtime gets no estimated time (the user's decision of 2026-12-08): the estimate is the board folder's
+        var ortNoTime = $"ONNX Runtime은 특성상 실행 시간을 미리 추정할 수 없습니다. 보드에서 `{OrtExample.FileName}`를 실행하면 한 번 더 돌린 시간을 찍습니다.";
+        if (perf is not null && hasBoardFolder)
         {
             b.AppendLine("## 추정 추론 시간");
             b.AppendLine();
@@ -405,18 +472,46 @@ public sealed class BoardPackager(ProjectStore store, EngineLayout? layout)
                 ? $"툴킷 시뮬레이터 값({perf.InferenceTimeMs.ToString("0.0##", inv)} ms, TOPST AI-G 보드 클럭)에 보드에서 잰 차이를 더한 추정입니다. **이 모델을 보드에서 잰 값은 아닙니다.**"
                 : "툴킷 시뮬레이터가 계산한 값입니다. **보드에서 잰 값이 아닙니다.**") + " 실제 값은 TOPST Toolkit 보드 화면의 속도 재기나 `tcnputestapp`으로 확인하세요.");
             b.AppendLine();
+            if (ort is not null)
+            {
+                b.AppendLine($"이 시간은 `{boardName}` 폴더로 실행할 때의 것입니다. " + ortNoTime);
+                b.AppendLine();
+            }
+        }
+        else if (ort is not null)
+        {
+            b.AppendLine("## 실행 시간");
+            b.AppendLine();
+            b.AppendLine(ortNoTime);
+            b.AppendLine();
         }
 
         b.AppendLine("## 들어 있는 것");
         b.AppendLine();
         b.AppendLine("| 경로 | 내용 |");
         b.AppendLine("|---|---|");
-        b.AppendLine($"| `{boardName}/` | **보드로 복사하는 폴더.** `npu_cmd.bin`(NPU 명령), `quantized_network.bin`(가중치), `net.so`(후처리 라이브러리)와 컴파일러가 만든 나머지 파일 |");
-        if (hasSample)
-            b.AppendLine($"| `{boardName}/sample/input.ia.bin` | 결과 확인용 사진을 NPU 입력 형식으로 바꾼 것 |");
+        if (hasBoardFolder)
+        {
+            b.AppendLine($"| `{boardName}/` | **보드로 복사하는 폴더.** `npu_cmd.bin`(NPU 명령), `quantized_network.bin`(가중치), `net.so`(후처리 라이브러리)와 컴파일러가 만든 나머지 파일 |");
+            if (hasSample)
+                b.AppendLine($"| `{boardName}/sample/input.ia.bin` | 결과 확인용 사진을 NPU 입력 형식으로 바꾼 것 |");
+        }
+        if (ort is { Report.Input: { } picture })
+        {
+            b.AppendLine($"| `{OrtFolder}/` | **ONNX Runtime으로 쓸 때 보드로 복사하는 폴더.** |");
+            b.AppendLine($"| `{OrtFolder}/{Path.GetFileName(ort.Model)}` | ONNX Runtime용 모델 — NPU가 하는 부분과 그 뒤 계산이 한 파일에 |");
+            b.AppendLine($"| `{OrtFolder}/{OrtExample.FileName}` | 확인용 사진을 넣고 결과를 출력하는 예제 |");
+            if (ort.HasSampleInput)
+                b.AppendLine($"| `{OrtFolder}/{OrtFiles.SampleInput}` | 결과 확인용 사진 — {picture.Shape[2]}×{picture.Shape[1]} RGB 바이트 |");
+            if (ort.HasExpected)
+                b.AppendLine($"| `{OrtFolder}/{OrtFiles.SampleOutput}` | 그 사진으로 PC가 계산한 출력 — 예제가 보드의 결과와 비교합니다 |");
+            if (ort.HasLabels)
+                b.AppendLine($"| `{OrtFolder}/{OrtFiles.Labels}` | 클래스 이름 — 예제가 찾은 클래스의 이름을 찍습니다 |");
+        }
         if (labelsFile is not null)
             b.AppendLine("| `labels.txt` | 클래스 이름 |");
-        b.AppendLine("| `runtime/` | `net.so`의 C 소스 (직접 다시 빌드할 때) |");
+        if (hasBoardFolder && hasRuntimeSource)
+            b.AppendLine("| `runtime/` | `net.so`의 C 소스 (직접 다시 빌드할 때) |");
         if (fastSource is not null && hasRuntimeSource)
             b.AppendLine($"| `runtime/{fastSource}`, `runtime/{FastBuildScript}` | 빠른 박스 계산 코드와 그것을 넣어 빌드하는 명령 |");
         if (hasBoardCheck)
@@ -425,8 +520,122 @@ public sealed class BoardPackager(ProjectStore store, EngineLayout? layout)
             b.AppendLine($"| `runtime/{TailCode.SourceName}`, `runtime/{FastBuildScript}` | 잘라낸 구간 코드와 그것을 넣어 빌드하는 명령 |");
         if (hasTailCheck)
             b.AppendLine($"| `board-check/` | 보드에서 잘라낸 구간 코드의 결과를 PC 계산과 비교하는 스크립트(`{TailCode.BoardCheckScript}`), 그 입력(`dump/`)과 기댓값(`expect/`) |");
-        b.AppendLine("| `project.json` | 이 결과를 다시 만들 수 있는 설정 |");
+        if (hasProjectFile)
+            b.AppendLine("| `project.json` | 이 결과를 다시 만들 수 있는 설정 |");
         return b.ToString();
+    }
+
+    /// <summary>
+    /// "ONNX Runtime으로 실행하기": what goes to the board, the example, the lines a program of the customer needs and
+    /// what the model takes and gives (design §11 "ONNX Runtime으로 쓰기").
+    /// </summary>
+    private static void AppendOrtRun(StringBuilder b, ProjectFile project, OrtPackage ort, bool hasBoardFolder)
+    {
+        var report = ort.Report;
+        var input = report.Input!;
+        var (height, width) = (input.Shape[1], input.Shape[2]);
+        var modelName = Path.GetFileName(ort.Model);
+
+        b.AppendLine("## ONNX Runtime으로 실행하기");
+        b.AppendLine();
+        b.AppendLine($"`{OrtFolder}/{modelName}`는 ONNX Runtime으로 여는 모델입니다. 모델의 앞부분은 NPU가, NPU 출력 뒤의 계산은 CPU가 실행하고, 출력은 원래 모델과 같습니다. " +
+                     "보드에 ONNX Runtime과 NPU 실행 공급자가 있어야 합니다.");
+        b.AppendLine();
+        b.AppendLine($"1. `{OrtFolder}` 폴더를 통째로 보드에 복사합니다.");
+        b.AppendLine();
+        b.AppendLine("   ```");
+        b.AppendLine($"   scp -r {OrtFolder}/ root@<보드 IP>:/home/root");
+        b.AppendLine("   ```");
+        b.AppendLine();
+        b.AppendLine("2. 보드에서 예제를 실행합니다.");
+        b.AppendLine();
+        b.AppendLine("   ```");
+        b.AppendLine($"   cd {OrtFolder}");
+        b.AppendLine($"   python3 {OrtExample.FileName}");
+        b.AppendLine("   ```");
+        b.AppendLine();
+        b.AppendLine(ort.HasSampleInput
+            ? $"   결과 확인용 사진(`{OrtFiles.SampleInput}`)을 넣고 출력을 찍습니다." +
+              (ort.HasExpected ? $" PC가 같은 사진으로 계산해 둔 값(`{OrtFiles.SampleOutput}`)과 같은지도 알려 줍니다." : "")
+            : $"   이 패키지에는 결과 확인용 사진이 없어서 사진을 주어야 합니다: `python3 {OrtExample.FileName} 사진.jpg`");
+        b.AppendLine();
+        // a board that had a python3 of its own keeps it: the app's Python is only python3.12 there (engine\board\utilities.json)
+        b.AppendLine($"   보드에 원래 파이썬이 있었다면 TOPST Toolkit이 넣은 파이썬은 `python3.12`입니다. 그때는 `python3.12 {OrtExample.FileName}`로 실행합니다.");
+        b.AppendLine();
+        b.AppendLine($"내 프로그램에서는 이렇게 씁니다. `{OrtExample.FileName}`에 같은 코드가 있습니다.");
+        b.AppendLine();
+        b.AppendLine("```python");
+        foreach (var line in OrtExample.Snippet(modelName, input.Name).Split('\n'))
+            b.AppendLine(line);
+        b.AppendLine("```");
+        b.AppendLine();
+        b.AppendLine("| | 이름 | 형식 |");
+        b.AppendLine("|---|---|---|");
+        b.AppendLine($"| 입력 | `{input.Name}` | uint8 · {OrtExample.ShapeText(input.Shape)} · RGB — 사진 바이트 그대로 |");
+        foreach (var o in report.Outputs)
+            b.AppendLine($"| 출력 | `{o.Name}` | {string.Join(" · ", new[] { o.Type, OrtExample.ShapeText(o.Shape) }.Where(t => t.Length > 0))} — 원래 모델과 같음 |");
+        b.AppendLine();
+        b.AppendLine($"- 사진을 {width}×{height} 크기로 줄여 RGB 바이트로 넣습니다. 정규화는 하지 않습니다. 설정에서 정한 값이 모델에 들어 있습니다.");
+        if (project.Options.Convert.Letterbox)
+            b.AppendLine($"- 이 프로젝트는 비율 유지(letterbox)를 켰습니다. 사진을 늘이지 않고 {OrtExample.LetterboxFill} 색으로 여백을 채워 정사각형으로 만든 뒤 줄입니다. 예제의 `read_picture`가 그렇게 합니다.");
+        b.AppendLine($"- 출력은 원래 모델(`{Path.GetFileName(project.Model!.Source)}`)의 출력 그대로입니다. 원래 모델에 쓰던 뒤처리 코드를 그대로 쓸 수 있습니다.");
+        if (ort.Objects is { } objects)
+            b.AppendLine($"- 이 모델은 찾은 물체의 상자를 직접 냅니다 (Ultralytics, 클래스 {objects.Classes}개). 예제의 `find_objects`가 출력에서 " +
+                         $"점수 {(objects.Conf * 100).ToString("0", CultureInfo.InvariantCulture)}% 이상인 물체를 골라 이름 · 점수 · 좌표를 찍습니다" +
+                         (objects.Layout == ModelBoxes.YoloV8Layout ? ". 한 클래스에서 많이 겹치는 상자는 점수가 높은 것만 남깁니다" : "") +
+                         $". 좌표는 모델이 받은 {width}×{height} 사진의 픽셀이고, 클래스 이름은 `{OrtFolder}/{OrtFiles.Labels}`에 있습니다.");
+        b.AppendLine($"- 예제에 jpg · png 파일을 주려면(`python3 {OrtExample.FileName} 사진.jpg`) 보드에 pillow가 있어야 합니다. TOPST Toolkit의 보드 › 유틸리티 › 라이브러리에서 넣을 수 있습니다.");
+        b.AppendLine("- NPU 실행 공급자는 `providers`에 이름만 적으면 됩니다. TOPST Toolkit이 보드 › 유틸리티에서 ONNX Runtime을 설치할 때, " +
+                     "프로그램이 `onnxruntime`을 불러오면 공급자가 바로 등록되게 해 둡니다.");
+        b.AppendLine("- CPU 스레드 1개(`intra_op_num_threads`)와 NPU 0번으로 엽니다. 스레드를 늘릴 때는 보드에서 결과가 같은지 먼저 확인합니다. " +
+                     $"NPU 1번은 `providers=[(\"{OrtExample.ProviderName}\", {{\"npu\": \"1\"}})]`로 고릅니다.");
+        b.AppendLine(report.Cpu is { Ops: > 0 } cpu
+            ? $"- NPU 출력 뒤의 연산 {cpu.Ops}개({string.Join(", ", cpu.OpTypes)})는 CPU가 계산합니다. 이 부분이 큰 모델은 " +
+              (hasBoardFolder ? "`tcnnapp`으로 실행할 때보다" : "보드 폴더(`tcnnapp`)로 실행할 때보다") + " 느릴 수 있습니다."
+            : "- 모델의 연산은 모두 NPU가 실행합니다. CPU는 NPU 출력을 원래 모델의 값으로 되돌리는 계산만 합니다.");
+        b.AppendLine("- 이 모델 파일은 TOPST AI-G 보드의 NPU용입니다. NPU 실행 공급자가 없는 ONNX Runtime(PC 등)에서는 열 수 없습니다.");
+        b.AppendLine();
+    }
+
+    /// <summary>"보드에서 실행하기": the official procedure with the package's folder (design §5.6).</summary>
+    private static void AppendBoardRun(StringBuilder b, string boardName, bool hasNetSo, bool hasSample)
+    {
+        b.AppendLine("## 보드에서 실행하기");
+        b.AppendLine();
+        b.AppendLine($"1. `{boardName}` 폴더를 통째로 보드에 복사합니다.");
+        b.AppendLine();
+        b.AppendLine("   ```");
+        b.AppendLine($"   scp -r {boardName}/ root@<보드 IP>:/home/root");
+        b.AppendLine("   ```");
+        b.AppendLine();
+        b.AppendLine("2. 보드에서 실행합니다.");
+        b.AppendLine();
+        b.AppendLine("   ```");
+        b.AppendLine($"   tcnnapp -n {boardName}/");
+        b.AppendLine("   ```");
+        b.AppendLine();
+        b.AppendLine($"   추론 시간만 재려면 `tcnputestapp -n {boardName}/` 를 씁니다." +
+                     (hasSample ? " 이 패키지의 `sample/input.ia.bin`(결과 확인용 사진)을 입력으로 씁니다." : ""));
+        b.AppendLine();
+        // verified on a TOPST AI-G board on 2026-11-22 (design §5.8): file in, file out, no camera and no display
+        b.AppendLine("   카메라와 화면 없이 사진 한 장으로 확인할 수도 있습니다. 입력과 출력은 PNG 파일이고, 추론을 한 번 한 뒤 메뉴에서 `x`를 누르면 끝납니다. 결과 그림에 상자와 추론 시간이 그려집니다.");
+        b.AppendLine();
+        b.AppendLine("   ```");
+        b.AppendLine($"   tcnnapp -n {boardName}/ -i file -p 사진.png -o file -P 결과.png");
+        b.AppendLine("   ```");
+        b.AppendLine();
+        b.AppendLine($"   `tcnnapp`이 실제로 읽는 파일은 `{boardName}/`의 `net.so`, `npu_cmd.bin`, `quantized_network.bin` 세 개입니다 (`tcnputestapp`은 `sample/input.ia.bin`도 씁니다). 보드의 저장 공간이 모자라면 이것들만 복사해도 됩니다.");
+        b.AppendLine();
+        if (!hasNetSo)
+        {
+            b.AppendLine("> **`net.so`가 들어 있지 않습니다.** 이 PC에 보드 도구(Arm 크로스 컴파일러)가 없어서 만들지 못했습니다. 보드에서 모델을 쓰려면 `net.so`가 필요합니다.");
+            b.AppendLine("> TOPST Toolkit의 설정 › 구성 요소에서 보드 도구를 설치한 뒤 다시 빌드하거나, Linux에서 직접 만듭니다:");
+            b.AppendLine(">");
+            b.AppendLine($"> 1. `{boardName}/network.h`와 `{boardName}/post_process.c`를 `runtime/`에 복사");
+            b.AppendLine("> 2. Arm GNU-A 9.2-2019.12 (`aarch64-none-linux-gnu`) 툴체인으로 `runtime/`에서 `make`");
+            b.AppendLine($"> 3. 만들어진 `net.so`를 `{boardName}/`에 복사");
+            b.AppendLine();
+        }
     }
 
     private static string CalibrationText(ProjectFile project)

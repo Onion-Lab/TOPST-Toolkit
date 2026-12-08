@@ -50,4 +50,12 @@ public enum SuggestedAction
 /// <param name="Title">One short sentence in plain Korean (design §5.3).</param>
 /// <param name="Detail">What to do about it.</param>
 /// <param name="Evidence">The log line that matched, for the details pane and diagnostics.</param>
-public sealed record ToolError(ToolErrorCode Code, string Title, string Detail, SuggestedAction Action, string? Evidence = null);
+public sealed record ToolError(ToolErrorCode Code, string Title, string Detail, SuggestedAction Action, string? Evidence = null)
+{
+    /// <summary>
+    /// For <see cref="ToolErrorCode.UnsupportedByNpu"/> from the converter's model reader: the operator type it stopped at
+    /// ("not supported layer (MatMul)"). The reader stops at the first such type, so the check of a model looks for the
+    /// next one by checking the part in front of it again (design §11, 2026-12-08). Null for every other error.
+    /// </summary>
+    public string? Operator { get; init; }
+}
